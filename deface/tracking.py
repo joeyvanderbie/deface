@@ -249,7 +249,7 @@ class FaceTracker:
             max_center_distance: float = 0.5,
             low_threshold_factor: float = 0.5,
             hold_frames: Optional[int] = None,
-            min_detections: int = 2,
+            min_detections: int = 3,
     ):
         if max_gap < 0:
             raise ValueError('max_gap must be >= 0')
@@ -359,7 +359,7 @@ class FaceTracker:
         observed, filled = [], []
         for track in self.tracks:
             if track.detections < self.min_detections:
-                continue  # detected in a single frame only: probably a false positive
+                continue  # detected in too few frames: probably a false positive
             res = track.box_at(frame_idx, self.max_gap, self.hold_limit)
             if res is not None:
                 box, score = res

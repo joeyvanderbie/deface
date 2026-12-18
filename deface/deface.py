@@ -162,7 +162,7 @@ def video_detect(
         tracker_type: str = 'botsort',
         tracking_cmc: str = 'sparseOptFlow',
         tracking_hold: float = 0.5,
-        tracking_min_detections: int = 2,
+        tracking_min_detections: int = 3,
         tracking_smooth: int = 3,
         projection: str = 'auto',
 ):
@@ -451,8 +451,8 @@ def parse_cli_args():
         '--tracking-hold', default=0.5, type=float, metavar='SECONDS',
         help='How long a tracked face that is lost (and not found again) is still anonymized, following its predicted motion. Also limits how long a face is anonymized before it is first detected (except for faces found in the first 2 x SECONDS of the video, which are anonymized from the first frame on). Default: 0.5.')
     parser.add_argument(
-        '--tracking-min-detections', default=2, type=int, metavar='K',
-        help='Faces that are detected in fewer than K frames (counting the look-ahead buffer) are not anonymized: these are mostly false positives. Use 1 to anonymize every detection above the threshold, as without tracking. Default: 2.')
+        '--tracking-min-detections', default=3, type=int, metavar='K',
+        help='Faces that are detected in fewer than K frames (counting the look-ahead buffer) are not anonymized: these are mostly false positives. Use 1 to anonymize every detection above the threshold, as without tracking. Default: 3.')
     parser.add_argument(
         '--tracking-smooth', default=3, type=int, metavar='FRAMES',
         help='Smooth the position and size of the masks of tracked faces over FRAMES frames before and after (following the camera motion), so that their shape changes gradually instead of jittering from frame to frame. The mask still covers the detected face. 0 disables smoothing. Only with "--tracker botsort". Default: 3.')

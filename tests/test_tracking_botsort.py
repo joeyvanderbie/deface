@@ -100,17 +100,30 @@ def test_faces_detected_in_one_frame_are_dropped():
     assert len(out[0]) == 0 and len(out[1]) == 0
 
 
-def test_faces_detected_in_two_frames_are_kept():
-    # Also if the second detection is weak, or comes later (look-ahead)
+def test_faces_detected_in_two_frames_are_dropped_by_default():
     tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
-    out = run(tracker, [[det(0, 0)], [det(0, 0, score=0.3)], [], [det(200, 100)], [], [det(200, 100)]])
-    assert len(out[0]) == 1 and len(out[3]) == 1
+    out = run(tracker, [[det(0, 0)], [det(0, 0)], [], []])
+    assert [len(out[i]) for i in range(4)] == [0, 0, 0, 0]
+
+
+def test_faces_detected_in_three_frames_are_kept():
+    # Also if detections are weak, or come later (look-ahead)
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
+    out = run(tracker, [[det(0, 0)], [det(0, 0, score=0.3)], [det(0, 0)], [det(200, 100)], [],
+                        [det(200, 100)], [det(200, 100)]])
+    assert len(out[0]) == 1
+    assert any(np.allclose(d[:4], [200, 100, 240, 140]) for d in out[3])
+    # With min_detections=2, two detections are enough
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none', min_detections=2)
+    out = run(tracker, [[det(0, 0)], [det(0, 0, score=0.3)], [], []])
+    assert len(out[0]) == 1
 
 
 def test_face_detected_every_third_frame_is_tracked():
     # BoT-SORT drops a new track that is not detected in the next frame; such faces
     # are re-linked, so the gaps are filled
-    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none')
+    # (max_gap=6: frame 0 is released when the look-ahead buffer holds 3 detections)
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=6, cmc_method='none')
     out = run(tracker, [[det(2 * t, 0)] if t % 3 == 0 else [] for t in range(13)])
     assert [len(out[t]) for t in range(13)] == [1] * 13
     assert len(set(map(id, tracker.records.values()))) <= 1

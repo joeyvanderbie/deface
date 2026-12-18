@@ -31,7 +31,7 @@ def test_frames_released_in_order_with_delay():
 
 
 def test_gap_is_interpolated():
-    tracker = FaceTracker(threshold=0.2, max_gap=3)
+    tracker = FaceTracker(threshold=0.2, max_gap=3, min_detections=2)
     out = run(tracker, [[det(0, 0)], [], [det(20, 10)]])
     assert len(out[1]) == 1
     # Interpolated, with the safety margin for 1 frame of distance to a detection
@@ -39,7 +39,7 @@ def test_gap_is_interpolated():
 
 
 def test_gap_longer_than_max_gap_is_not_interpolated():
-    tracker = FaceTracker(threshold=0.2, max_gap=1)
+    tracker = FaceTracker(threshold=0.2, max_gap=1, min_detections=2)
     out = run(tracker, [[det(0, 0)], [det(0, 0)], [], [], [det(0, 0)], [det(0, 0)]])
     # Frame 2 is held (within max_gap after the last detection). Frame 3 is not covered:
     # the gap is too long to interpolate, and the new track is not yet confirmed when
@@ -49,7 +49,7 @@ def test_gap_longer_than_max_gap_is_not_interpolated():
 
 
 def test_last_box_is_held_when_face_disappears():
-    tracker = FaceTracker(threshold=0.2, max_gap=2)
+    tracker = FaceTracker(threshold=0.2, max_gap=2, min_detections=2)
     out = run(tracker, [[det(0, 0)], [det(0, 0)], [], [], [], []])
     assert [len(out[i]) for i in range(6)] == [1, 1, 1, 1, 0, 0]
     np.testing.assert_allclose(out[3][0][:4], expand_box([0, 0, 40, 40], 2))
@@ -76,14 +76,17 @@ def test_single_detection_is_kept_with_min_detections_1():
     assert [len(out[i]) for i in range(4)] == [0, 1, 0, 0]
 
 
-def test_two_detections_are_kept():
+def test_faces_need_three_detections_by_default():
     tracker = FaceTracker(threshold=0.2, max_gap=3)
     out = run(tracker, [[det(0, 0)], [det(0, 0, score=0.15)], [], []])
+    assert len(out[0]) == 0
+    tracker = FaceTracker(threshold=0.2, max_gap=3)
+    out = run(tracker, [[det(0, 0)], [det(0, 0, score=0.15)], [det(0, 0)], []])
     assert len(out[0]) == 1
 
 
 def test_distant_detection_is_not_matched():
-    tracker = FaceTracker(threshold=0.2, max_gap=3)
+    tracker = FaceTracker(threshold=0.2, max_gap=3, min_detections=2)
     # Face jumps far away: this must be a different face, so frame 1 should not be
     # filled with a box between the two positions.
     out = run(tracker, [[det(0, 0)], [det(0, 0)], [], [det(500, 500)], [det(500, 500)]])
@@ -93,7 +96,7 @@ def test_distant_detection_is_not_matched():
 
 
 def test_two_faces_keep_separate_tracks():
-    tracker = FaceTracker(threshold=0.2, max_gap=3)
+    tracker = FaceTracker(threshold=0.2, max_gap=3, min_detections=2)
     out = run(tracker, [
         [det(0, 0), det(200, 0)],
         [det(200, 0)],

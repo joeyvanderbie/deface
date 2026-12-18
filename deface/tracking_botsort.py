@@ -210,7 +210,7 @@ class BotSortFaceTracker:
             hold_seconds: float = 0.5,
             projection: str = 'flat',
             frame_size: Optional[Tuple[int, int]] = None,
-            min_detections: int = 2,
+            min_detections: int = 3,
             smooth_frames: int = 3,
     ):
         if max_gap < 0:
