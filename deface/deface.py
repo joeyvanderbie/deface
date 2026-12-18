@@ -4,6 +4,7 @@ import argparse
 import json
 import mimetypes
 import os
+from collections import deque
 from typing import Dict, Tuple
 
 import tqdm
@@ -16,6 +17,7 @@ import cv2
 
 from deface import __version__
 from deface.centerface import CenterFace
+from deface.tracking import FaceTracker
 
 
 def scale_bb(x1, y1, x2, y2, mask_scale=1.0):
@@ -118,7 +120,10 @@ def video_detect(
         replaceimg = None,
         keep_audio: bool = False,
         mosaicsize: int = 20,
-        disable_progress_output = False
+        disable_progress_output = False,
+        tracking: bool = True,
+        tracking_frames: int = 3,
+        tracking_iou: float = 0.3,
 ):
     try:
         if 'fps' in ffmpeg_config:
@@ -158,10 +163,8 @@ def video_detect(
             opath, format='FFMPEG', mode='I', **_ffmpeg_config
         )
 
-    for frame in read_iter:
-        # Perform network inference, get bb dets but discard landmark predictions
-        dets, _ = centerface(frame, threshold=threshold)
-
+    def emit(frame, dets) -> bool:
+        """Anonymize and output a frame. Returns False if the user quit the preview."""
         anonymize_frame(
             dets, frame, mask_scale=mask_scale,
             replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
@@ -175,8 +178,38 @@ def video_detect(
             cv2.imshow('Preview of anonymization results (quit by pressing Q or Escape)', frame[:, :, ::-1])  # RGB -> RGB
             if cv2.waitKey(1) & 0xFF in [ord('q'), 27]:  # 27 is the escape key code
                 cv2.destroyAllWindows()
-                break
+                return False
+        return True
+
+    if tracking:
+        tracker = FaceTracker(threshold=threshold, max_gap=tracking_frames, iou_threshold=tracking_iou)
+        detect_threshold = tracker.low_threshold
+        frame_buffer = deque()  # Frames waiting for the tracker to finalize their detections
+    else:
+        tracker = None
+        detect_threshold = threshold
+
+    keep_going = True
+    for frame in read_iter:
+        # Perform network inference, get bb dets but discard landmark predictions
+        dets, _ = centerface(frame, threshold=detect_threshold)
+
+        if tracker is None:
+            keep_going = emit(frame, dets)
+        else:
+            frame_buffer.append(frame)
+            for _, final_dets in tracker.update(dets):
+                keep_going = emit(frame_buffer.popleft(), final_dets)
+                if not keep_going:
+                    break
         bar.update()
+        if not keep_going:
+            break
+
+    if tracker is not None and keep_going:
+        for _, final_dets in tracker.flush():
+            if not emit(frame_buffer.popleft(), final_dets):
+                break
     reader.close()
     if opath is not None:
         writer.close()
@@ -324,6 +357,15 @@ def parse_cli_args():
     parser.add_argument(
         '--keep-metadata', '-m', default=False, action='store_true',
         help='Keep metadata of the original image. Default : False.')
+    parser.add_argument(
+        '--tracking', default='on', choices=['on', 'off'],
+        help='Track faces over video frames, so that faces that are briefly missed by the detector are still anonymized. Default: "on".')
+    parser.add_argument(
+        '--tracking-frames', default=3, type=int, metavar='N',
+        help='Maximum number of consecutive frames in which a tracked face may be missed and still be anonymized (by interpolating between detections, or by holding the last known position). Output is delayed by N frames. Default: 3.')
+    parser.add_argument(
+        '--tracking-iou', default=0.3, type=float, metavar='IOU',
+        help='Minimum overlap (intersection over union) between a detection and a tracked face to consider them the same face. Lower values allow faster motion but increase the risk of confusing faces. Default: 0.3.')
     parser.add_argument('--help', '-h', action='help', help='Show this help message and exit.')
 
     args = parser.parse_args()
@@ -332,6 +374,9 @@ def parse_cli_args():
         parser.print_help()
         print('\nPlease supply at least one input path.')
         exit(1)
+
+    if args.tracking_frames < 0:
+        parser.error('--tracking-frames must be >= 0')
 
     if args.input == ['cam']:  # Shortcut for webcam demo with live preview
         args.input = ['<video0>']
@@ -371,6 +416,9 @@ def main():
     keep_metadata = args.keep_metadata
     replaceimg = None
     disable_progress_output = args.disable_progress_output
+    tracking = args.tracking == 'on'
+    tracking_frames = args.tracking_frames
+    tracking_iou = args.tracking_iou
 
     if in_shape is not None:
         w, h = in_shape.split('x')
@@ -417,7 +465,10 @@ def main():
                 ffmpeg_config=ffmpeg_config,
                 replaceimg=replaceimg,
                 mosaicsize=mosaicsize,
-                disable_progress_output=disable_progress_output
+                disable_progress_output=disable_progress_output,
+                tracking=tracking,
+                tracking_frames=tracking_frames,
+                tracking_iou=tracking_iou,
             )
         elif filetype == 'image':
             image_detect(

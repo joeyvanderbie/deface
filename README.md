@@ -55,11 +55,13 @@ The output may vary depending on your installed version, but it should look simi
 
 ```
 usage: deface [--output O] [--thresh T] [--scale WxH] [--preview] [--boxes]
-              [--draw-scores] [--mask-scale M]
+              [--draw-scores] [--disable-progress-output] [--mask-scale M]
               [--replacewith {blur,solid,none,img,mosaic}]
               [--replaceimg REPLACEIMG] [--mosaicsize width] [--keep-audio]
               [--ffmpeg-config FFMPEG_CONFIG] [--backend {auto,onnxrt,opencv}]
-              [--execution-provider EP] [--version] [--help]
+              [--execution-provider EP] [--version] [--keep-metadata]
+              [--tracking {on,off}] [--tracking-frames N] [--tracking-iou IOU]
+              [--help]
               [input ...]
 
 Video anonymization by face detection
@@ -74,12 +76,12 @@ positional arguments:
                         demo can be started by running `$ deface cam` (which
                         is a shortcut for `$ deface -p '<video0>'`.
 
-optional arguments:
-  --output O, -o O      Output file name. Defaults to input path + postfix
+options:
+  --output, -o O        Output file name. Defaults to input path + postfix
                         "_anonymized".
-  --thresh T, -t T      Detection threshold (tune this to trade off between
+  --thresh, -t T        Detection threshold (tune this to trade off between
                         false positive and false negative rate). Default: 0.2.
-  --scale WxH, -s WxH   Downscale images for network inference to this size
+  --scale, -s WxH       Downscale images for network inference to this size
                         (format: WxH, example: --scale 640x360).
   --preview, -p         Enable live preview GUI (can decrease performance).
   --boxes               Use boxes instead of ellipse masks.
@@ -110,13 +112,26 @@ optional arguments:
   --backend {auto,onnxrt,opencv}
                         Backend for ONNX model execution. Default: "auto"
                         (prefer onnxrt if available).
-  --execution-provider EP, --ep EP
+  --execution-provider, --ep EP
                         Override onnxrt execution provider (see
                         https://onnxruntime.ai/docs/execution-providers/). If
                         not specified, the presumably fastest available one
-                        will be automatically selected. Only used if backend is
-                        onnxrt.
+                        will be automatically selected. Only used if backend
+                        is onnxrt.
   --version             Print version number and exit.
+  --keep-metadata, -m   Keep metadata of the original image. Default : False.
+  --tracking {on,off}   Track faces over video frames, so that faces that are
+                        briefly missed by the detector are still anonymized.
+                        Default: "on".
+  --tracking-frames N   Maximum number of consecutive frames in which a
+                        tracked face may be missed and still be anonymized (by
+                        interpolating between detections, or by holding the
+                        last known position). Output is delayed by N frames.
+                        Default: 3.
+  --tracking-iou IOU    Minimum overlap (intersection over union) between a
+                        detection and a tracked face to consider them the same
+                        face. Lower values allow faster motion but increase
+                        the risk of confusing faces. Default: 0.3.
   --help, -h            Show this help message and exit.
 ```
 
@@ -184,6 +199,23 @@ For example, if your inputs have the common aspect ratio 16:9, you can instruct 
 If the results at this fairly low resolution are not good enough, detection at 720p input resolution (`--scale 1280x720`) may work better.
 
 
+### Face tracking in videos
+
+The face detector looks at each video frame on its own, so a face can be missed for a frame or two (for example because of motion blur or a head turn) and briefly become visible in the output.
+To prevent this, `deface` tracks faces over video frames by default:
+
+- Detections in consecutive frames are linked into tracks when their bounding boxes overlap (see `--tracking-iou`) or their centers are close relative to the face size, so that different faces are not mixed up.
+- Detections with a score below `--thresh` (down to half of it) are accepted only if they continue an existing face track. New faces still need a score above `--thresh`.
+- If a tracked face is missed for up to `--tracking-frames` frames (default: 3) and then detected again, its position is interpolated for the missed frames. If it is not detected again, its last known position stays masked for up to `--tracking-frames` frames.
+
+To fill gaps, the output is delayed by `--tracking-frames` frames, which is also noticeable in the live preview.
+Tracking only applies to videos and camera inputs. To process each frame independently as before, disable it with:
+
+    $ deface video.mp4 --tracking off
+
+If faces move quickly, a lower `--tracking-iou` value can help. A larger `--tracking-frames` value bridges longer gaps but can also leave masks on places where a face no longer is.
+
+
 ## Hardware acceleration
 
 Depending on your available hardware, you can speed up neural network inference by enabling the optional [ONNX Runtime](https://microsoft.github.io/onnxruntime/) backend of `deface`. For optimal performance you should install it with appropriate [Execution Providers](https://onnxruntime.ai/docs/execution-providers) for your system. If you have multiple Execution Providers installed, ONNX Runtime will try to automatically use the fastest one available.
@@ -222,7 +254,7 @@ If you your setup doesn't fit with these recommendations, look into the availabl
 The included face detection system is based on CenterFace ([code](https://github.com/Star-Clouds/centerface), [paper](https://arxiv.org/abs/1911.03599)), a deep neural network optimized for fast but reliable detection of human faces in photos.
 The network was trained on the [WIDER FACE](http://shuoyang1213.me/WIDERFACE/) dataset, which contains annotated photos showing faces in a wide variety of scales, poses and occlusions.
 
-Although the face detector is originally intended to be used for normal 2D images, `deface` can also use it to detect faces in video data by analyzing each video frame independently.
+Although the face detector is originally intended to be used for normal 2D images, `deface` can also use it to detect faces in video data by analyzing each video frame and linking the detections over frames with a lightweight tracker (see [Face tracking in videos](#face-tracking-in-videos)).
 The face bounding boxes predicted by the CenterFace detector are then used as masks to determine where to apply anonymization filters.
 
 
