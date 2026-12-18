@@ -4,6 +4,7 @@
 
 `deface` is a simple command-line tool for automatic anonymization of faces in videos or photos.
 It works by first detecting all human faces in each video frame and then applying an anonymization filter (blurring or black boxes) on each detected face region.
+In videos, faces are tracked over frames, so that faces which the detector misses for a few frames are still anonymized (see [Face tracking in videos](#face-tracking-in-videos)).
 By default all audio tracks are discarded as well.
 
 
@@ -36,6 +37,7 @@ If you want to try out anonymizing a video using the default settings, you just 
     $ deface myvideos/vid1.mp4
 
 This will write the the output to the new video file `myvideos/vid1_anonymized.mp4`.
+Face tracking is enabled by default for videos; see [Face tracking in videos](#face-tracking-in-videos) for how to tune or disable it.
 
 ### Live capture demo
 
@@ -201,19 +203,54 @@ If the results at this fairly low resolution are not good enough, detection at 7
 
 ### Face tracking in videos
 
-The face detector looks at each video frame on its own, so a face can be missed for a frame or two (for example because of motion blur or a head turn) and briefly become visible in the output.
-To prevent this, `deface` tracks faces over video frames by default:
+The face detector looks at each video frame on its own. Because of motion blur, a head turn, partial occlusion or lighting changes, it can miss a face for a single frame or a few frames, which would leave that face briefly visible in the output.
+To prevent this, `deface` tracks faces over video frames. Tracking is **enabled by default** for video files and camera inputs. Photos are not affected.
 
-- Detections in consecutive frames are linked into tracks when their bounding boxes overlap (see `--tracking-iou`) or their centers are close relative to the face size, so that different faces are not mixed up.
-- Detections with a score below `--thresh` (down to half of it) are accepted only if they continue an existing face track. New faces still need a score above `--thresh`.
-- If a tracked face is missed for up to `--tracking-frames` frames (default: 3) and then detected again, its position is interpolated for the missed frames. If it is not detected again, its last known position stays masked for up to `--tracking-frames` frames.
+#### How tracking works
 
-To fill gaps, the output is delayed by `--tracking-frames` frames, which is also noticeable in the live preview.
-Tracking only applies to videos and camera inputs. To process each frame independently as before, disable it with:
+1. **Linking detections into tracks.** Every detected face starts or continues a *track*. For each new frame, the expected position of every track is predicted from its last positions (assuming constant motion). A detection is assigned to a track if its box overlaps the predicted box by at least `--tracking-iou` (intersection over union), or if the distance between both box centers is small compared with the face size (at most half the face size; this limit grows slightly the longer a face has been missed). Detections that fail both tests are never assigned to the track, which ensures that two different people are not treated as the same face. If several detections qualify, the best matching pairs are assigned first.
+2. **Using weak detections for known faces.** With tracking enabled, the detector runs at half of the `--thresh` value. Detections with a score between half of `--thresh` and `--thresh` are only used if they continue an existing track, which catches faces whose score drops briefly (e.g. during a head turn). New faces still need a score of at least `--thresh`, so this does not add false positives in other parts of the image.
+3. **Filling gaps.** The output is written with a delay of `--tracking-frames` frames, so `deface` can look ahead before anonymizing a frame:
+   - If a face is detected in frame 1, missed in frame 2 and detected again in frame 3, its box in frame 2 is interpolated between the boxes of frames 1 and 3. This works for gaps of up to `--tracking-frames` consecutive frames.
+   - If a face is not detected again (e.g. because the person left the picture or the detector lost them), its last known box remains masked for up to `--tracking-frames` frames. This errs on the side of privacy.
+   - If a filled-in box overlaps a face that was actually detected in the same frame, only the detected box is used, so faces are not masked twice.
 
-    $ deface video.mp4 --tracking off
+A track ends when its face has not been detected for more than `--tracking-frames` frames. If the face is detected again later, a new track is started.
 
-If faces move quickly, a lower `--tracking-iou` value can help. A larger `--tracking-frames` value bridges longer gaps but can also leave masks on places where a face no longer is.
+#### Options
+
+Option | Default | Description
+:--|:--|:--
+`--tracking {on,off}` | `on` | Enable or disable face tracking for videos. With `off`, every frame is processed independently, as in earlier versions of `deface`.
+`--tracking-frames N` | `3` | Maximum number of consecutive frames in which a face may be missed and still be masked, by interpolation or by holding its last known position. This is also the output delay in frames. `0` disables gap filling, but weak detections are still used for known faces.
+`--tracking-iou IOU` | `0.3` | Minimum overlap between a detection and the predicted position of a track to consider them the same face. Lower values allow faster motion, higher values make confusing two nearby faces less likely.
+
+#### Examples
+
+Use tracking with the default settings:
+
+    $ deface myvideos/vid1.mp4
+
+Bridge longer detection gaps, for example in shaky or low-quality footage:
+
+    $ deface myvideos/vid1.mp4 --tracking-frames 8
+
+Allow faster face motion between frames (e.g. low frame rate videos or fast camera pans):
+
+    $ deface myvideos/vid1.mp4 --tracking-iou 0.15
+
+Disable tracking and process every frame independently:
+
+    $ deface myvideos/vid1.mp4 --tracking off
+
+#### Trade-offs and limitations
+
+- **Output delay:** Frames are written `--tracking-frames` frames late. For files this makes no difference. In the live camera preview (`deface cam`) it causes a small delay of about 0.1 seconds at 30 fps with the default setting.
+- **Masks can linger:** When a face disappears, its mask stays in place for up to `--tracking-frames` frames. Larger values bridge longer gaps but also leave masks longer on places where a face no longer is.
+- **More masked regions:** Because weak detections are used for known faces, slightly more regions are masked than without tracking. Use `--tracking off` if you need the exact per-frame behaviour.
+- **Gaps that are too long:** A face missed for more than `--tracking-frames` consecutive frames is not filled in. Increase `--tracking-frames` or lower `--thresh` in that case.
+- **Faces entering the picture:** Frames before a face is first detected are not masked retroactively.
+- **Fast motion:** Faces that move more than roughly half their size between frames may not be linked to their track. Their detections are still masked, but gaps in them are not filled. Lowering `--tracking-iou` can help.
 
 
 ## Hardware acceleration
