@@ -20,6 +20,10 @@ the face tracking:
 - **Following lost faces.** If a face is not found again, its mask follows
   the Kalman prediction of BoT-SORT (which includes camera motion) for up to
   ``hold_frames`` frames (``--tracking-hold``).
+- **Colour check.** If a face is not detected, the colours at its previous
+  position (moved with the camera motion, or at the Kalman prediction) are
+  compared with the previous frame; if they are nearly the same, the face is
+  still considered there (for up to ``color_hold_seconds``).
 - **Backward tracking.** When a new face is found, weak detections in the
   buffered earlier frames are linked to it backward (following the camera
   motion), and its first box is held backward, so that faces entering the
@@ -47,6 +51,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from deface.appearance import color_difference, crop_patch
 from deface.botsort import BoTSORT
 from deface.equirect import EquirectGeometry, SphericalGMC
 from deface.tracking import DUPLICATE_IOU, MIN_HITS, box_iou, expand_box
@@ -131,6 +136,8 @@ class _FaceRecord:
         self.dets: Dict[int, Tuple[np.ndarray, float]] = {}  # matched detections
         self.preds: Dict[int, np.ndarray] = {}  # Kalman predictions while lost
         self.smooth_cache: Dict[int, np.ndarray] = {}  # smoothed boxes of final frames
+        self.color: Dict[int, np.ndarray] = {}  # boxes where the lost face's colours were found
+        self.patch: Optional[Tuple[int, np.ndarray]] = None  # (frame, image patch) of the latest box
         self.first_seen = frame_idx
         self.last_seen = frame_idx
         self.hits = 0
@@ -146,6 +153,22 @@ class _FaceRecord:
             self.hits += 1
 
     @property
+    def last_known(self) -> int:
+        """Last frame with a detection or a colour match."""
+        return max(self.last_seen, max(self.color, default=self.last_seen))
+
+    def known_box(self, frame_idx: int) -> np.ndarray:
+        """Detected or colour matched box in a frame that has one."""
+        if frame_idx in self.dets:
+            return self.dets[frame_idx][0]
+        return self.color[frame_idx]
+
+    def score_before(self, frame_idx: int) -> float:
+        """Score of the last detection up to ``frame_idx``."""
+        frames = [f for f in self.dets if f <= frame_idx]
+        return self.dets[max(frames)][1] if frames else self.threshold
+
+    @property
     def reliable(self) -> bool:
         span = self.last_seen - self.first_seen + 1
         return self.hits >= MIN_HITS and self.hits / span >= MIN_HIT_RATIO
@@ -157,6 +180,8 @@ class _FaceRecord:
             del self.preds[f]
         for f in [f for f in self.smooth_cache if f < min_frame]:
             del self.smooth_cache[f]
+        for f in [f for f in self.color if f < min_frame]:
+            del self.color[f]
 
 
 class BotSortFaceTracker:
@@ -197,6 +222,14 @@ class BotSortFaceTracker:
         smooth_frames: Detected boxes are smoothed over this many frames before
             and after (``--tracking-smooth``), after moving them with the camera
             motion, so that the mask shape changes gradually. 0 disables it.
+        color_threshold: Colour check (``--tracking-color``): when a face is not
+            detected, the colours at its position in the previous frame are
+            compared with the same position (moved with the camera motion, or
+            the Kalman prediction) in the current frame. If the mean colour
+            difference (0-1, see ``deface.appearance``) is at most this value,
+            the face is considered still there. 0 disables the check.
+        color_hold_seconds: The colour check keeps a face for at most this long
+            after it was last detected (``--tracking-color-hold``).
     """
 
     def __init__(
@@ -212,9 +245,13 @@ class BotSortFaceTracker:
             frame_size: Optional[Tuple[int, int]] = None,
             min_detections: int = 3,
             smooth_frames: int = 3,
+            color_threshold: float = 0.08,
+            color_hold_seconds: float = 2.0,
     ):
         if max_gap < 0:
             raise ValueError('max_gap must be >= 0')
+        self.color_threshold = max(0.0, color_threshold)
+        self.color_hold_frames = max(0, int(round(color_hold_seconds * (frame_rate or 30))))
         self.min_detections = max(1, min_detections)
         self.smooth_frames = max(0, smooth_frames)
         if iou_threshold is None:
@@ -311,6 +348,8 @@ class BotSortFaceTracker:
                 # Kalman prediction including camera motion
                 rec.preds[t] = self.geometry.normalize(track.tlbr)
 
+        self._check_colors(t, frame)
+
         unused = [d for d in dets if not any(np.allclose(d[:4], u) for u in used_boxes)]
         self._unused[t] = np.array([d for d in unused if d[4] <= self.threshold]).reshape(-1, 5)
         self._orphans[t] = np.array([d for d in unused if d[4] > self.threshold]).reshape(-1, 5)
@@ -326,16 +365,50 @@ class BotSortFaceTracker:
         self._cleanup()
         return released
 
+    def _check_colors(self, t: int, frame: np.ndarray):
+        """Colour check: keep faces that were not detected, but whose colours are still in place."""
+        if self.color_threshold <= 0 or self.color_hold_frames <= 0 or frame is None:
+            return
+        wrap = self.geometry.wraps
+        for rec in list(self.records.values()):
+            if t in rec.dets:
+                continue
+            if rec.patch is None or rec.patch[0] != t - 1 or t - rec.last_seen > self.color_hold_frames:
+                continue
+            prev_box = rec.known_box(t - 1)
+            # Where the face would be if it did not move (only the camera moved), and
+            # where BoT-SORT predicts it (if the face moved on)
+            candidates = [self.geometry.normalize(self._move(prev_box, t - 1, t))]
+            if t in rec.preds:
+                candidates.append(rec.preds[t])
+            best, best_diff, best_patch = None, None, None
+            for box in candidates:
+                patch = crop_patch(frame, box, wrap=wrap)
+                if patch is None:
+                    continue
+                diff = color_difference(rec.patch[1], patch)
+                if best is None or diff < best_diff:
+                    best, best_diff, best_patch = box, diff, patch
+            if best is not None and best_diff <= self.color_threshold:
+                rec.color[t] = np.asarray(best, dtype=np.float64)
+                rec.patch = (t, best_patch)
+        # Remember the colours of every detected face for the next frame
+        for rec in self.records.values():
+            if t in rec.dets:
+                patch = crop_patch(frame, rec.dets[t][0], wrap=wrap)
+                rec.patch = None if patch is None else (t, patch)
+
     def _relink(self, track, t: int) -> Optional[_FaceRecord]:
         """Find the earlier face a new BoT-SORT track continues, if any (see ``RELINK_IOU``)."""
         box = np.asarray(track.det_tlbr, dtype=np.float64)
         alive = {tr.track_id for tr in self.bot.tracked_stracks + self.bot.lost_stracks}
         best, best_dist = None, None
         for rec in list(self.records.values()):
-            gap = t - rec.last_seen - 1
-            if rec.last_seen >= t or gap > self.max_gap or rec.track_id in alive:
+            last = rec.last_known
+            gap = t - last - 1
+            if last >= t or gap > self.max_gap or rec.track_id in alive:
                 continue
-            expected = self.geometry.align(self._move(rec.dets[rec.last_seen][0], rec.last_seen, t), box)
+            expected = self.geometry.align(self._move(rec.known_box(last), last, t), box)
             iou = box_iou(expected, box)
             size = max(expected[2] - expected[0], expected[3] - expected[1], box[2] - box[0], box[3] - box[1])
             ce = (expected[:2] + expected[2:]) / 2
@@ -415,6 +488,9 @@ class BotSortFaceTracker:
             return None
         if not rec.reliable:
             return None
+        if f in rec.color:
+            # Not detected, but its colours are still in place
+            return rec.color[f], rec.score_before(f), False
         hold = min(rec.hits, self.hold_frames)
         if f < rec.first_seen:
             # Hold the first box backward, following the camera motion. Faces found
@@ -424,11 +500,14 @@ class BotSortFaceTracker:
                 box, score = self._det_box(rec, rec.first_seen), rec.dets[rec.first_seen][1]
                 return expand_box(self._move(box, rec.first_seen, f), rec.first_seen - f), score, False
             return None
-        before = [g for g in rec.dets if g < f]
+        before = [g for g in rec.dets if g < f] + [g for g in rec.color if g < f]
         if not before:
             return None
         prev_f = max(before)
-        pbox, pscore = self._det_box(rec, prev_f), rec.dets[prev_f][1]
+        if prev_f in rec.dets:
+            pbox, pscore = self._det_box(rec, prev_f), rec.dets[prev_f][1]
+        else:
+            pbox, pscore = rec.color[prev_f], rec.score_before(prev_f)
         after = [g for g in rec.dets if g > f]
         if after:
             next_f = min(after)
@@ -440,7 +519,7 @@ class BotSortFaceTracker:
                 return expand_box(box, min(f - prev_f, next_f - f)), min(pscore, nscore), False
         if f - prev_f <= hold:
             # Face lost: follow the Kalman prediction (or the last box, moved with the camera)
-            box = rec.preds.get(f)
+            box = rec.preds.get(f) if prev_f in rec.dets else None
             if box is None:
                 box = self._move(pbox, prev_f, f)
             return expand_box(box, f - prev_f), pscore, False
@@ -466,7 +545,7 @@ class BotSortFaceTracker:
     def _cleanup(self):
         oldest_needed = self._pending[0] if self._pending else self._frame_idx + 1
         min_frame = oldest_needed - max(self.max_gap + 1, self.hold_frames, self.smooth_frames)
-        for tid in [tid for tid, rec in self.records.items() if rec.last_seen < min_frame]:
+        for tid in [tid for tid, rec in self.records.items() if rec.last_known < min_frame]:
             del self.records[tid]
         for rec in list(self.records.values()):
             rec.prune(min_frame)

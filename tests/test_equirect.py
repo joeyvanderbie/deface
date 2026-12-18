@@ -135,7 +135,7 @@ def test_spherical_gmc_estimates_camera_rotation():
 
 def test_tracker_follows_face_across_the_seam():
     frame = np.zeros((H, W, 3), np.uint8)
-    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none', projection='equirect', frame_size=(W, H))
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none', projection='equirect', frame_size=(W, H), color_threshold=0)
     out = {}
     xs = [W - 40, W - 30, W - 20, None, W, W + 10, W + 20]  # crosses the right edge, missed once
     for x in xs:

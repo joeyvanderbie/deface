@@ -163,7 +163,7 @@ def test_smoothing_reduces_box_jitter_but_keeps_face_covered():
 
 
 def test_gap_is_interpolated():
-    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none', color_threshold=0)
     out = run(tracker, [[det(0, 0)], [det(6, 0)], [], [det(18, 0)], [det(24, 0)]])
     assert len(out[2]) == 1
     np.testing.assert_allclose(out[2][0][:4], expand_box([12, 0, 52, 40], 1), atol=1e-3)
@@ -175,7 +175,7 @@ def test_gap_is_interpolated_with_camera_motion():
     frames = textured_frames(shifts)
     dets = [[det(100 + dx, 80 + dy)] for dx, dy in shifts]
     dets[2] = []  # detector misses the face in frame 2
-    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3)
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, color_threshold=0)
     out = run(tracker, dets, frames)
     assert len(out[2]) == 1
     # Without camera motion compensation the box would be interpolated to x ~ 109
@@ -183,7 +183,7 @@ def test_gap_is_interpolated_with_camera_motion():
 
 
 def test_lost_face_is_held_for_a_few_frames():
-    tracker = BotSortFaceTracker(threshold=0.5, max_gap=10, cmc_method='none')
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=10, cmc_method='none', color_threshold=0)
     out = run(tracker, [[det(0, 0)], [det(0, 0)], [det(0, 0)]] + [[]] * 6)
     # Detected in 3 frames, so held for 3 frames
     assert [len(out[i]) for i in range(9)] == [1] * 6 + [0] * 3
@@ -248,3 +248,71 @@ def test_two_crossing_faces_keep_their_tracks():
     # other way around: no identity switch when the boxes overlap at frame 6
     positions = {t.track_id: t.det_tlbr[0] for t in tracker.bot.tracked_stracks}
     assert positions == {1: pytest.approx(130), 2: pytest.approx(30)}
+
+
+# Colour check
+
+def face_frames(positions, size=(240, 320), face=40, seed=0):
+    """Frames of a random background with a bright 'face' square at the given (x, y) (None: no face)."""
+    rng = np.random.default_rng(seed)
+    background = (rng.random((size[0], size[1], 3)) * 255).astype(np.uint8)
+    frames = []
+    for pos in positions:
+        f = background.copy()
+        if pos is not None:
+            x, y = pos
+            f[y:y + face, x:x + face] = (230, 180, 150)
+            f[y + 10:y + 16, x + 8:x + 32] = (40, 30, 30)
+        frames.append(f)
+    return frames
+
+
+def test_color_check_keeps_undetected_face_in_place():
+    # Face detected in frames 0-4, then the detector loses it, but it is still there
+    frames = face_frames([(100, 80)] * 30)
+    dets = [[det(100, 80)] for _ in range(5)] + [[] for _ in range(25)]
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none', frame_rate=10,
+                                 hold_seconds=0.1, color_hold_seconds=2)
+    out = run(tracker, dets, frames)
+    # Held by colour for 2 s (20 frames) after the last detection, then 1 frame (hold_seconds)
+    assert [len(out[t]) for t in range(30)] == [1] * 26 + [0] * 4
+    np.testing.assert_allclose(out[10][0][:4], [100, 80, 140, 120], atol=1e-3)
+
+
+def test_color_check_stops_when_face_leaves():
+    # The face is gone from frame 8 on: the background is visible there
+    frames = face_frames([(100, 80)] * 8 + [None] * 12)
+    dets = [[det(100, 80)] for _ in range(5)] + [[] for _ in range(15)]
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none', frame_rate=10,
+                                 hold_seconds=0.1)
+    out = run(tracker, dets, frames)
+    assert [len(out[t]) for t in range(20)] == [1] * 9 + [0] * 11  # frames 5-7 by colour, 8 held
+
+
+def test_color_check_follows_camera_motion():
+    shifts = [(3 * t, 0) for t in range(12)]
+    frames = textured_frames(shifts)
+    dets = [[det(100 + dx, 80 + dy)] for dx, dy in shifts[:4]] + [[] for _ in range(8)]
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, frame_rate=10, hold_seconds=0)
+    out = run(tracker, dets, frames)
+    assert all(len(out[t]) == 1 for t in range(12))
+    np.testing.assert_allclose(out[11][0][:4], [133, 80, 173, 120], atol=1.5)
+
+
+def test_color_check_can_be_disabled():
+    frames = face_frames([(100, 80)] * 12)
+    dets = [[det(100, 80)] for _ in range(5)] + [[] for _ in range(7)]
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none', frame_rate=10,
+                                 hold_seconds=0.1, color_threshold=0)
+    out = run(tracker, dets, frames)
+    assert [len(out[t]) for t in range(12)] == [1] * 6 + [0] * 6
+
+
+def test_crop_patch_wraps_around_for_360_frames():
+    from deface.appearance import crop_patch
+    frame = np.zeros((100, 200, 3), np.uint8)
+    frame[:, :10] = 255
+    frame[:, 190:] = 255
+    p = crop_patch(frame, [190, 10, 210, 30], wrap=True)
+    assert p is not None and p.min() > 250
+    assert crop_patch(frame, [190, 10, 210, 30], wrap=False) is None  # half outside the frame

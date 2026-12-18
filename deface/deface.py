@@ -164,6 +164,8 @@ def video_detect(
         tracking_hold: float = 0.5,
         tracking_min_detections: int = 3,
         tracking_smooth: int = 3,
+        tracking_color: float = 0.08,
+        tracking_color_hold: float = 2.0,
         projection: str = 'auto',
 ):
     try:
@@ -235,6 +237,7 @@ def video_detect(
             cmc_method=tracking_cmc, frame_rate=fps, hold_seconds=tracking_hold,
             projection=projection, frame_size=(width, height),
             min_detections=tracking_min_detections, smooth_frames=tracking_smooth,
+            color_threshold=tracking_color, color_hold_seconds=tracking_color_hold,
         )
         detect_threshold = tracker.low_threshold
         frame_buffer = deque()  # Frames waiting for the tracker to finalize their detections
@@ -454,6 +457,12 @@ def parse_cli_args():
         '--tracking-min-detections', default=3, type=int, metavar='K',
         help='Faces that are detected in fewer than K frames (counting the look-ahead buffer) are not anonymized: these are mostly false positives. Use 1 to anonymize every detection above the threshold, as without tracking. Default: 3.')
     parser.add_argument(
+        '--tracking-color', default=0.08, type=float, metavar='DIFF',
+        help='Colour check: when a tracked face is not detected in a frame, compare the colours where it was in the previous frame with the same place in this frame (following the camera motion). If the mean colour difference (0-1) is at most DIFF, the face is considered still there and stays anonymized. 0 disables the colour check. Only with "--tracker botsort". Default: 0.08.')
+    parser.add_argument(
+        '--tracking-color-hold', default=2.0, type=float, metavar='SECONDS',
+        help='Maximum time the colour check keeps a face that is no longer detected. Default: 2.')
+    parser.add_argument(
         '--tracking-smooth', default=3, type=int, metavar='FRAMES',
         help='Smooth the position and size of the masks of tracked faces over FRAMES frames before and after (following the camera motion), so that their shape changes gradually instead of jittering from frame to frame. The mask still covers the detected face. 0 disables smoothing. Only with "--tracker botsort". Default: 3.')
     parser.add_argument(
@@ -476,6 +485,10 @@ def parse_cli_args():
         parser.error('--tracking-min-detections must be >= 1')
     if args.tracking_smooth < 0:
         parser.error('--tracking-smooth must be >= 0')
+    if not 0 <= args.tracking_color <= 1:
+        parser.error('--tracking-color must be between 0 and 1')
+    if args.tracking_color_hold < 0:
+        parser.error('--tracking-color-hold must be >= 0')
 
     if args.input == ['cam']:  # Shortcut for webcam demo with live preview
         args.input = ['<video0>']
@@ -523,6 +536,8 @@ def main():
     tracking_hold = args.tracking_hold
     tracking_min_detections = args.tracking_min_detections
     tracking_smooth = args.tracking_smooth
+    tracking_color = args.tracking_color
+    tracking_color_hold = args.tracking_color_hold
     projection = args.projection
 
     if in_shape is not None:
@@ -579,6 +594,8 @@ def main():
                 tracking_hold=tracking_hold,
                 tracking_min_detections=tracking_min_detections,
                 tracking_smooth=tracking_smooth,
+                tracking_color=tracking_color,
+                tracking_color_hold=tracking_color_hold,
                 projection=projection,
             )
         elif filetype == 'image':
