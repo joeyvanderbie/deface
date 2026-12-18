@@ -5,22 +5,32 @@ are briefly missed by the detector (motion blur, head turns, occlusion, ...)
 are still anonymized. It works on detections only and needs no extra
 dependencies besides numpy.
 
-Three mechanisms are combined:
+The following mechanisms are combined:
 
 1. **Association with a distance gate.** Detections are matched to existing
-   tracks by bounding box overlap (IoU) with the track's predicted position,
-   or by the distance between box centers relative to the face size. A pair
-   that passes neither test is never matched, so different faces are not mixed
-   up.
+   tracks by bounding box overlap (IoU) with the track's predicted or last
+   known position, or by the distance between box centers relative to the
+   face size. A pair that passes neither test is never matched, so different
+   faces are not mixed up. Motion is estimated over several detections so that
+   box jitter does not break tracks.
 2. **Low-confidence matching.** The detector is expected to run with a lower
    threshold than the user-facing one. Detections with a score below the
    normal threshold are only accepted if they continue an existing track;
    new tracks always require a detection above the normal threshold.
-3. **Gap filling with a look-ahead buffer.** Frames are released with a delay
+3. **Reliability check.** Weak detections and filled-in boxes are only used
+   for tracks that were confidently detected in at least ``MIN_HITS`` frames
+   and in at least ``MIN_HIT_RATIO`` of the frames they span. Flickering false
+   positives are therefore not extended, while confident detections are
+   always used, as without tracking.
+4. **Gap filling with a look-ahead buffer.** Frames are released with a delay
    of ``max_gap`` frames. If a track is missed for up to ``max_gap`` frames and
    then found again, the box is linearly interpolated for the missed frames.
-   If a track is not found again, its last known box is held for up to
-   ``max_gap`` frames.
+   If a track is not found again, its last known box is held for a number of
+   frames that grows with the number of detections (at most ``max_gap``).
+5. **Backward tracking.** When a new track starts, unused weak detections in
+   the buffered earlier frames are linked to it, and its first box is held
+   backward, so that faces at the start of a video or entering the picture are
+   masked from the first frames on.
 """
 
 from collections import deque
@@ -30,6 +40,16 @@ import numpy as np
 
 # Interpolated / held boxes overlapping a kept box by more than this are dropped
 DUPLICATE_IOU = 0.3
+# A track is only trusted (its weak detections used and its boxes interpolated or
+# held) if it has at least MIN_HITS confident detections, in at least MIN_HIT_RATIO
+# of the frames it spans. False positives typically flicker: they are confidently
+# detected in a few frames only and are otherwise kept alive by weak detections.
+MIN_HITS = 2
+MIN_HIT_RATIO = 0.5
+# Number of recent observations used to estimate a track's velocity
+VELOCITY_WINDOW = 5
+# Maximum assumed face speed per frame, relative to the face size
+MAX_SPEED = 0.5
 
 
 def box_iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -56,33 +76,82 @@ def normalized_center_distance(a: np.ndarray, b: np.ndarray) -> float:
 class Track:
     """A single tracked face: its observed boxes, indexed by frame number."""
 
-    def __init__(self, track_id: int, frame_idx: int, box: np.ndarray, score: float):
+    def __init__(self, track_id: int, frame_idx: int, box: np.ndarray, score: float, threshold: float):
         self.id = track_id
+        self.threshold = threshold
         # frame index -> (box, score)
-        self.observations: Dict[int, Tuple[np.ndarray, float]] = {frame_idx: (box, score)}
+        self.observations: Dict[int, Tuple[np.ndarray, float]] = {}
+        self.first_seen = frame_idx
         self.last_seen = frame_idx
+        self.last_confident = frame_idx
+        self.hits = 0  # number of confident detections (score >= threshold)
+        self.add(frame_idx, box, score)
 
     def add(self, frame_idx: int, box: np.ndarray, score: float):
         self.observations[frame_idx] = (box, score)
-        self.last_seen = frame_idx
+        self.first_seen = min(self.first_seen, frame_idx)
+        self.last_seen = max(self.last_seen, frame_idx)
+        if score >= self.threshold:
+            self.hits += 1
+            self.last_confident = max(self.last_confident, frame_idx)
 
-    def velocity(self) -> np.ndarray:
-        """Per-frame box velocity estimated from the two most recent observations."""
+    @property
+    def reliable(self) -> bool:
+        span = self.last_seen - self.first_seen + 1
+        return self.hits >= MIN_HITS and self.hits / span >= MIN_HIT_RATIO
+
+    def velocity(self, backward: bool = False) -> np.ndarray:
+        """Per-frame box velocity (center motion only, size kept constant).
+
+        Estimated by a least squares fit over the most recent observations (or the
+        earliest ones if ``backward``), which is much less sensitive to box jitter
+        than the difference of two observations. The speed is capped at
+        ``MAX_SPEED`` times the face size per frame.
+        """
         frames = sorted(self.observations)
+        frames = frames[:VELOCITY_WINDOW] if backward else frames[-VELOCITY_WINDOW:]
         if len(frames) < 2:
             return np.zeros(4)
-        f1, f2 = frames[-2], frames[-1]
-        return (self.observations[f2][0] - self.observations[f1][0]) / (f2 - f1)
+        t = np.array(frames, dtype=np.float64)
+        boxes = np.array([self.observations[f][0] for f in frames])
+        centers = np.stack([(boxes[:, 0] + boxes[:, 2]) / 2, (boxes[:, 1] + boxes[:, 3]) / 2], axis=1)
+        tc = t - t.mean()
+        v = (tc[:, None] * (centers - centers.mean(axis=0))).sum(axis=0) / (tc ** 2).sum()
+        size = np.sqrt(max(1e-6, np.mean((boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]))))
+        v = np.clip(v, -MAX_SPEED * size, MAX_SPEED * size)
+        return np.array([v[0], v[1], v[0], v[1]])
+
+    def anchor(self, frame_idx: int) -> np.ndarray:
+        """The observed box closest in time to ``frame_idx`` (last box, or first box when looking backward)."""
+        f = self.first_seen if frame_idx < self.first_seen else self.last_seen
+        return self.observations[f][0]
 
     def predict(self, frame_idx: int) -> np.ndarray:
-        """Predicted box at ``frame_idx`` assuming constant velocity."""
-        last_box = self.observations[self.last_seen][0]
-        return last_box + self.velocity() * (frame_idx - self.last_seen)
+        """Predicted box at ``frame_idx`` assuming constant velocity (works in both directions)."""
+        if frame_idx < self.first_seen:
+            return self.anchor(frame_idx) + self.velocity(backward=True) * (frame_idx - self.first_seen)
+        return self.anchor(frame_idx) + self.velocity() * (frame_idx - self.last_seen)
+
+    def hold_frames(self, max_gap: int) -> int:
+        """How many frames a box may be held: longer for faces that were detected more often."""
+        return min(max_gap, self.hits)
 
     def box_at(self, frame_idx: int, max_gap: int) -> Optional[Tuple[np.ndarray, float]]:
         """Box for ``frame_idx``: observed, interpolated or held. None if the track does not cover it."""
-        if frame_idx in self.observations:
-            return self.observations[frame_idx]
+        obs = self.observations.get(frame_idx)
+        if obs is not None and obs[1] >= self.threshold:
+            # Confident detections are always used, as without tracking
+            return obs
+        if not self.reliable:
+            # Possibly a false positive: do not add anything beyond its confident detections
+            return None
+        if obs is not None:
+            return obs
+        if frame_idx < self.first_seen:
+            # Face is detected later: hold its first box backward
+            if self.first_seen - frame_idx <= self.hold_frames(max_gap):
+                return self.observations[self.first_seen]
+            return None
         before = [f for f in self.observations if f < frame_idx]
         if not before:
             return None
@@ -96,15 +165,15 @@ class Track:
                 t = (frame_idx - prev_f) / (next_f - prev_f)
                 return pbox + t * (nbox - pbox), min(pscore, nscore)
             return None
-        if frame_idx - prev_f <= max_gap:
+        if frame_idx - prev_f <= self.hold_frames(max_gap):
             # Track was not found again: hold the last known box
             return self.observations[prev_f]
         return None
 
     def prune(self, min_frame: int):
-        """Forget observations older than ``min_frame`` (always keeps the two newest ones)."""
+        """Forget observations older than ``min_frame`` (always keeps the newest ones)."""
         frames = sorted(self.observations)
-        for f in frames[:-2]:
+        for f in frames[:-VELOCITY_WINDOW]:
             if f < min_frame:
                 del self.observations[f]
 
@@ -159,6 +228,8 @@ class FaceTracker:
         self._next_id = 0
         self._frame_idx = -1  # index of the most recently pushed frame
         self._pending = deque()  # indices of frames not yet released
+        # frame index -> low-confidence detections that no track used (yet), for pending frames
+        self._unused: Dict[int, np.ndarray] = {}
 
     def _similarity(self, track_box: np.ndarray, det_box: np.ndarray, elapsed: int) -> Optional[float]:
         """Matching score in [0, 1], or None if the pair fails the distance gate.
@@ -174,14 +245,22 @@ class FaceTracker:
             return None
         return max(iou, 1.0 - dist / max_dist)
 
+    def _track_similarity(self, track: Track, det_box: np.ndarray, frame_idx: int) -> Optional[float]:
+        """Best similarity of a detection to the track's predicted or nearest observed box."""
+        if frame_idx < track.first_seen:
+            elapsed = track.first_seen - frame_idx
+        else:
+            elapsed = frame_idx - track.last_seen
+        sims = [self._similarity(box, det_box, elapsed) for box in (track.predict(frame_idx), track.anchor(frame_idx))]
+        sims = [x for x in sims if x is not None]
+        return max(sims) if sims else None
+
     def _match(self, tracks: List[Track], dets: np.ndarray, frame_idx: int):
         """Greedy matching, best pairs first. Returns (matches, unmatched track idxs, unmatched det idxs)."""
         candidates = []
         for ti, track in enumerate(tracks):
-            pred = track.predict(frame_idx)
-            elapsed = frame_idx - track.last_seen
             for di, det in enumerate(dets):
-                sim = self._similarity(pred, det[:4], elapsed)
+                sim = self._track_similarity(track, det[:4], frame_idx)
                 if sim is not None:
                     candidates.append((sim, ti, di))
         candidates.sort(key=lambda c: c[0], reverse=True)
@@ -207,16 +286,38 @@ class FaceTracker:
         for ti, di in matches:
             active[ti].add(frame_idx, high[di, :4], float(high[di, 4]))
 
-        # Stage 2: low-confidence detections may only continue remaining tracks
-        remaining = [active[i] for i in unmatched_t]
-        matches_low, _, _ = self._match(remaining, low, frame_idx)
+        # Stage 2: low-confidence detections may only continue remaining tracks, and
+        # cannot keep a track alive on their own for longer than max_gap + 1 frames
+        remaining = [active[i] for i in unmatched_t if frame_idx - active[i].last_confident <= self.max_gap + 1]
+        matches_low, _, unmatched_low = self._match(remaining, low, frame_idx)
         for ti, di in matches_low:
             remaining[ti].add(frame_idx, low[di, :4], float(low[di, 4]))
+        self._unused[frame_idx] = low[unmatched_low]
 
         # Confident detections without a track start a new one
         for di in unmatched_d:
-            self.tracks.append(Track(self._next_id, frame_idx, high[di, :4], float(high[di, 4])))
+            track = Track(self._next_id, frame_idx, high[di, :4], float(high[di, 4]), self.threshold)
             self._next_id += 1
+            self._extend_backward(track, frame_idx)
+            self.tracks.append(track)
+
+    def _extend_backward(self, track: Track, frame_idx: int):
+        """Backward tracking: link unused low-confidence detections in buffered earlier frames to a new track."""
+        if not self._pending:
+            return
+        for f in range(frame_idx - 1, self._pending[0] - 1, -1):
+            if track.first_seen - f - 1 > self.max_gap:
+                break
+            low = self._unused.get(f)
+            if low is None or len(low) == 0:
+                continue
+            sims = [self._track_similarity(track, d[:4], f) for d in low]
+            valid = [(sim, i) for i, sim in enumerate(sims) if sim is not None]
+            if not valid:
+                continue
+            _, best = max(valid)
+            track.add(f, low[best, :4], float(low[best, 4]))
+            self._unused[f] = np.delete(low, best, axis=0)
 
     def _finalize(self, frame_idx: int) -> np.ndarray:
         observed, filled = [], []
@@ -240,6 +341,8 @@ class FaceTracker:
         oldest_needed = self._pending[0] if self._pending else self._frame_idx + 1
         for t in self.tracks:
             t.prune(oldest_needed - self.max_gap - 1)
+        for f in [f for f in self._unused if f < oldest_needed]:
+            del self._unused[f]
 
     def update(self, dets) -> List[Tuple[int, np.ndarray]]:
         """Add detections for the next frame.
@@ -269,4 +372,5 @@ class FaceTracker:
             f = self._pending.popleft()
             released.append((f, self._finalize(f)))
         self.tracks = []
+        self._unused = {}
         return released

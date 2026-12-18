@@ -39,26 +39,42 @@ def test_gap_is_interpolated():
 
 def test_gap_longer_than_max_gap_is_not_interpolated():
     tracker = FaceTracker(threshold=0.2, max_gap=1)
-    out = run(tracker, [[det(0, 0)], [], [], [det(0, 0)]])
-    # Frame 1 is held (within max_gap after the last detection), frame 2 is not covered
-    assert len(out[1]) == 1
-    assert len(out[2]) == 0
+    out = run(tracker, [[det(0, 0)], [det(0, 0)], [], [], [det(0, 0)], [det(0, 0)]])
+    # Frame 2 is held (within max_gap after the last detection). Frame 3 is not covered:
+    # the gap is too long to interpolate, and the new track is not yet confirmed when
+    # frame 3 leaves the buffer, so it is not held backward.
+    assert [len(out[i]) for i in range(6)] == [1, 1, 1, 0, 1, 1]
+    assert tracker._next_id == 2
 
 
 def test_last_box_is_held_when_face_disappears():
     tracker = FaceTracker(threshold=0.2, max_gap=2)
-    out = run(tracker, [[det(0, 0)], [], [], [], []])
-    assert [len(out[i]) for i in range(5)] == [1, 1, 1, 0, 0]
-    np.testing.assert_allclose(out[2][0][:4], [0, 0, 40, 40])
+    out = run(tracker, [[det(0, 0)], [det(0, 0)], [], [], [], []])
+    assert [len(out[i]) for i in range(6)] == [1, 1, 1, 1, 0, 0]
+    np.testing.assert_allclose(out[3][0][:4], [0, 0, 40, 40])
+
+
+def test_hold_is_limited_by_number_of_detections():
+    tracker = FaceTracker(threshold=0.2, max_gap=10)
+    out = run(tracker, [[det(0, 0)], [det(0, 0)], [det(0, 0)]] + [[]] * 6)
+    # Seen in 3 frames, so held for 3 frames although max_gap is 10
+    assert [len(out[i]) for i in range(9)] == [1] * 6 + [0] * 3
+
+
+def test_single_detection_is_not_held():
+    # A face detected only once may be a false positive: it is masked in that frame only
+    tracker = FaceTracker(threshold=0.2, max_gap=3)
+    out = run(tracker, [[], [det(0, 0)], [], []])
+    assert [len(out[i]) for i in range(4)] == [0, 1, 0, 0]
 
 
 def test_distant_detection_is_not_matched():
     tracker = FaceTracker(threshold=0.2, max_gap=3)
     # Face jumps far away: this must be a different face, so frame 1 should not be
     # filled with a box between the two positions.
-    out = run(tracker, [[det(0, 0)], [], [det(500, 500)]])
-    assert len(out[1]) == 1  # only the held box of the first face
-    np.testing.assert_allclose(out[1][0][:4], [0, 0, 40, 40])
+    out = run(tracker, [[det(0, 0)], [det(0, 0)], [], [det(500, 500)], [det(500, 500)]])
+    assert len(out[2]) == 2  # held box of the first face, backward-held box of the second one
+    np.testing.assert_allclose(sorted(out[2][:, 0].tolist()), [0, 500])
     assert len(tracker.tracks) == 0
 
 
@@ -77,11 +93,12 @@ def test_low_confidence_detection_continues_track_only():
     tracker = FaceTracker(threshold=0.5, max_gap=0)
     out = run(tracker, [
         [det(0, 0, score=0.9)],
+        [det(0, 0, score=0.9)],
         [det(2, 0, score=0.3), det(300, 300, score=0.3)],
     ])
     # The weak detection near the existing track is kept, the isolated one is dropped
-    assert len(out[1]) == 1
-    np.testing.assert_allclose(out[1][0][:4], [2, 0, 42, 40])
+    assert len(out[2]) == 1
+    np.testing.assert_allclose(out[2][0][:4], [2, 0, 42, 40])
     assert tracker.low_threshold == pytest.approx(0.25)
 
 
@@ -113,3 +130,47 @@ def test_held_box_overlapping_a_detection_is_dropped():
     assert tracker._next_id == 2  # two tracks were started
     assert len(out[1]) == 1
     np.testing.assert_allclose(out[1][0][:4], [8, 0, 48, 40])
+
+
+def test_jittery_motion_keeps_one_track():
+    # Small face moving 5 px per frame with +-3 px detection jitter, and a missed frame
+    rng = np.random.default_rng(0)
+    frames = []
+    for i in range(20):
+        jitter = rng.uniform(-3, 3, size=2)
+        frames.append([] if i % 4 == 2 else [det(100 - 5 * i + jitter[0], 50 + jitter[1], size=18)])
+    tracker = FaceTracker(threshold=0.2, max_gap=10)
+    out = run(tracker, frames)
+    assert tracker._next_id == 1
+    assert all(len(out[i]) == 1 for i in range(20))
+
+
+def test_backward_tracking_links_weak_detections():
+    # The face is only weakly detected in the first frames (no track exists yet). Once a
+    # confident detection starts a track, the weak detections are linked backward.
+    tracker = FaceTracker(threshold=0.5, max_gap=5)
+    out = run(tracker, [
+        [det(0, 0, score=0.3), det(300, 300, score=0.3)],
+        [det(3, 0, score=0.3)],
+        [det(6, 0, score=0.9)],
+        [det(9, 0, score=0.9)],
+    ])
+    assert len(out[0]) == 1
+    np.testing.assert_allclose(out[0][0][:4], [0, 0, 40, 40])
+    np.testing.assert_allclose(out[1][0][:4], [3, 0, 43, 40])
+
+
+def test_backward_hold_at_video_start():
+    tracker = FaceTracker(threshold=0.2, max_gap=10)
+    out = run(tracker, [[], [], [], [det(0, 0)], [det(0, 0)], [det(0, 0)], [det(0, 0)]])
+    # Seen in 4 frames: its first box is held backward over the 3 frames before
+    assert all(len(out[i]) == 1 for i in range(7))
+
+
+def test_flickering_false_positive_is_not_extended():
+    # Confidently detected only once, then kept alive by weak detections only: this
+    # looks like a false positive, so only its confident detection is used.
+    tracker = FaceTracker(threshold=0.5, max_gap=5)
+    frames = [[det(0, 0, score=0.6)], [det(0, 0, score=0.6)]] + [[det(0, 0, score=0.3)]] * 6
+    out = run(tracker, frames)
+    assert [len(out[i]) for i in range(8)] == [1, 1, 0, 0, 0, 0, 0, 0]

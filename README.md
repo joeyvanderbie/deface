@@ -208,12 +208,14 @@ To prevent this, `deface` tracks faces over video frames. Tracking is **enabled 
 
 #### How tracking works
 
-1. **Linking detections into tracks.** Every detected face starts or continues a *track*. For each new frame, the expected position of every track is predicted from its last positions (assuming constant motion). A detection is assigned to a track if its box overlaps the predicted box by at least `--tracking-iou` (intersection over union), or if the distance between both box centers is small compared with the face size (at most half the face size; this limit grows slightly the longer a face has been missed). Detections that fail both tests are never assigned to the track, which ensures that two different people are not treated as the same face. If several detections qualify, the best matching pairs are assigned first.
+1. **Linking detections into tracks.** Every detected face starts or continues a *track*. For each new frame, the expected position of every track is predicted from its recent positions (assuming constant motion, estimated over the last few detections so that jittery boxes do not throw it off). A detection is assigned to a track if its box overlaps the predicted or the last known box by at least `--tracking-iou` (intersection over union), or if the distance between both box centers is small compared with the face size (at most half the face size; this limit grows slightly the longer a face has been missed). Detections that fail both tests are never assigned to the track, which ensures that two different people are not treated as the same face. If several detections qualify, the best matching pairs are assigned first.
 2. **Using weak detections for known faces.** With tracking enabled, the detector runs at half of the `--thresh` value. Detections with a score between half of `--thresh` and `--thresh` are only used if they continue an existing track, which catches faces whose score drops briefly (e.g. during a head turn). New faces still need a score of at least `--thresh`, so this does not add false positives in other parts of the image.
-3. **Filling gaps.** The output is written with a delay of `--tracking-frames` frames, so `deface` can look ahead before anonymizing a frame:
+3. **Only trusting reliable tracks.** False positives (e.g. a bag or a pattern that looks a bit like a face) are typically detected confidently in a few frames only. A track is therefore only trusted if its face was detected with a score of at least `--thresh` in at least 2 frames, and in at least half of the frames the track spans. Weak detections and filled-in boxes (see below) are only used for trusted tracks. Detections with a score of at least `--thresh` are always anonymized, exactly as without tracking.
+4. **Filling gaps.** The output is written with a delay of `--tracking-frames` frames, so `deface` can look ahead before anonymizing a frame:
    - If a face is detected in frame 1, missed in frame 2 and detected again in frame 3, its box in frame 2 is interpolated between the boxes of frames 1 and 3. This works for gaps of up to `--tracking-frames` consecutive frames.
-   - If a face is not detected again (e.g. because the person left the picture or the detector lost them), its last known box remains masked for up to `--tracking-frames` frames. This errs on the side of privacy.
+   - If a face is not detected again (e.g. because the person left the picture or the detector lost them), its last known box remains masked for a few frames: as many frames as the face was confidently detected, but at most `--tracking-frames`. This errs on the side of privacy without leaving masks behind for long.
    - If a filled-in box overlaps a face that was actually detected in the same frame, only the detected box is used, so faces are not masked twice.
+5. **Backward tracking.** When a new face is found, `deface` also looks back at the frames that are still in the look-ahead buffer. Weak detections of that face in earlier frames, which were not used yet because no track existed, are linked to the new track. In addition, its first box is masked backward over the frames before it was first detected (as many frames as it is confidently detected, at most `--tracking-frames`). This covers faces at the very beginning of a video and faces that enter the picture, which the detector often only finds after a few frames.
 
 A track ends when its face has not been detected for more than `--tracking-frames` frames. If the face is detected again later, a new track is started.
 
@@ -222,7 +224,7 @@ A track ends when its face has not been detected for more than `--tracking-frame
 Option | Default | Description
 :--|:--|:--
 `--tracking {on,off}` | `on` | Enable or disable face tracking for videos. With `off`, every frame is processed independently, as in earlier versions of `deface`.
-`--tracking-frames N` | `3` | Maximum number of consecutive frames in which a face may be missed and still be masked, by interpolation or by holding its last known position. This is also the output delay in frames. `0` disables gap filling, but weak detections are still used for known faces.
+`--tracking-frames N` | `3` | Maximum number of consecutive frames in which a face may be missed and still be masked, by interpolation or by holding its first or last known position. This is also the output delay in frames, and the number of earlier frames that backward tracking can reach. `0` disables gap filling and backward tracking, but weak detections are still used for known faces.
 `--tracking-iou IOU` | `0.3` | Minimum overlap between a detection and the predicted position of a track to consider them the same face. Lower values allow faster motion, higher values make confusing two nearby faces less likely.
 
 #### Examples
@@ -246,10 +248,11 @@ Disable tracking and process every frame independently:
 #### Trade-offs and limitations
 
 - **Output delay:** Frames are written `--tracking-frames` frames late. For files this makes no difference. In the live camera preview (`deface cam`) it causes a small delay of about 0.1 seconds at 30 fps with the default setting.
-- **Masks can linger:** When a face disappears, its mask stays in place for up to `--tracking-frames` frames. Larger values bridge longer gaps but also leave masks longer on places where a face no longer is.
-- **More masked regions:** Because weak detections are used for known faces, slightly more regions are masked than without tracking. Use `--tracking off` if you need the exact per-frame behaviour.
+- **Masks can linger:** When a face disappears, its mask can stay in place for up to `--tracking-frames` frames (and appear up to `--tracking-frames` frames before a face is first detected). Larger values bridge longer gaps but also leave masks longer on places where a face no longer (or not yet) is.
+- **More masked regions:** Because weak detections and filled-in boxes are used for reliably tracked faces, slightly more regions are masked than without tracking. Use `--tracking off` if you need the exact per-frame behaviour.
+- **Unreliable faces are not filled in:** A face that is confidently detected in fewer than half of the frames (e.g. very small or mostly hidden faces) is treated like a possible false positive: its confident detections are masked, but gaps between them are not filled. Lowering `--thresh` can help in that case.
 - **Gaps that are too long:** A face missed for more than `--tracking-frames` consecutive frames is not filled in. Increase `--tracking-frames` or lower `--thresh` in that case.
-- **Faces entering the picture:** Frames before a face is first detected are not masked retroactively.
+- **Short buffers and new faces:** Backward tracking only reaches frames that are still in the look-ahead buffer, and only once the new face is trusted. With a small `--tracking-frames` value, the first frames of a new face may therefore not be masked. Larger values (e.g. `--tracking-frames 10`) work better for this.
 - **Fast motion:** Faces that move more than roughly half their size between frames may not be linked to their track. Their detections are still masked, but gaps in them are not filled. Lowering `--tracking-iou` can help.
 
 
