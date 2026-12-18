@@ -4,6 +4,7 @@ import pytest
 from deface.botsort import BoTSORT
 from deface.botsort.gmc import GMC
 from deface.botsort.matching import bbox_ious, linear_assignment
+from deface.tracking import expand_box
 from deface.tracking_botsort import BotSortFaceTracker, warp_box
 
 
@@ -97,7 +98,7 @@ def test_gap_is_interpolated():
     tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
     out = run(tracker, [[det(0, 0)], [det(6, 0)], [], [det(18, 0)], [det(24, 0)]])
     assert len(out[2]) == 1
-    np.testing.assert_allclose(out[2][0][:4], [12, 0, 52, 40], atol=1e-3)
+    np.testing.assert_allclose(out[2][0][:4], expand_box([12, 0, 52, 40], 1), atol=1e-3)
 
 
 def test_gap_is_interpolated_with_camera_motion():
@@ -110,7 +111,7 @@ def test_gap_is_interpolated_with_camera_motion():
     out = run(tracker, dets, frames)
     assert len(out[2]) == 1
     # Without camera motion compensation the box would be interpolated to x ~ 109
-    np.testing.assert_allclose(out[2][0][:4], [94, 84, 134, 124], atol=1.5)
+    np.testing.assert_allclose(out[2][0][:4], expand_box([94, 84, 134, 124], 1), atol=1.5)
 
 
 def test_lost_face_is_held_for_a_few_frames():
@@ -127,10 +128,13 @@ def test_single_detection_is_not_extended():
 
 
 def test_flickering_false_positive_is_not_extended():
-    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none')
-    frames = [[det(0, 0, score=0.6)], [det(0, 0, score=0.6)]] + [[det(0, 0, score=0.3)]] * 6
+    # Reliability is judged when a frame leaves the look-ahead buffer; with a buffer
+    # longer than this clip, all frames are judged with the complete track
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=20, cmc_method='none')
+    # Confidently detected in 2 of 10 frames (20%), otherwise only weakly
+    frames = [[det(0, 0, score=0.6)], [det(0, 0, score=0.6)]] + [[det(0, 0, score=0.3)]] * 8
     out = run(tracker, frames)
-    assert [len(out[i]) for i in range(8)] == [1, 1, 0, 0, 0, 0, 0, 0]
+    assert [len(out[i]) for i in range(10)] == [1, 1] + [0] * 8
 
 
 def test_weak_detections_continue_reliable_track():

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from deface.tracking import FaceTracker
+from deface.tracking import FaceTracker, expand_box
 
 
 def det(x, y, size=40, score=0.9):
@@ -34,7 +34,8 @@ def test_gap_is_interpolated():
     tracker = FaceTracker(threshold=0.2, max_gap=3)
     out = run(tracker, [[det(0, 0)], [], [det(20, 10)]])
     assert len(out[1]) == 1
-    np.testing.assert_allclose(out[1][0][:4], [10, 5, 50, 45])
+    # Interpolated, with the safety margin for 1 frame of distance to a detection
+    np.testing.assert_allclose(out[1][0][:4], expand_box([10, 5, 50, 45], 1))
 
 
 def test_gap_longer_than_max_gap_is_not_interpolated():
@@ -51,7 +52,7 @@ def test_last_box_is_held_when_face_disappears():
     tracker = FaceTracker(threshold=0.2, max_gap=2)
     out = run(tracker, [[det(0, 0)], [det(0, 0)], [], [], [], []])
     assert [len(out[i]) for i in range(6)] == [1, 1, 1, 1, 0, 0]
-    np.testing.assert_allclose(out[3][0][:4], [0, 0, 40, 40])
+    np.testing.assert_allclose(out[3][0][:4], expand_box([0, 0, 40, 40], 2))
 
 
 def test_hold_is_limited_by_number_of_detections():
@@ -74,7 +75,7 @@ def test_distant_detection_is_not_matched():
     # filled with a box between the two positions.
     out = run(tracker, [[det(0, 0)], [det(0, 0)], [], [det(500, 500)], [det(500, 500)]])
     assert len(out[2]) == 2  # held box of the first face, backward-held box of the second one
-    np.testing.assert_allclose(sorted(out[2][:, 0].tolist()), [0, 500])
+    np.testing.assert_allclose(sorted(out[2][:, 0].tolist()), [-2, 498])
     assert len(tracker.tracks) == 0
 
 
@@ -86,7 +87,7 @@ def test_two_faces_keep_separate_tracks():
         [det(4, 0), det(200, 0)],
     ])
     boxes = sorted(out[1][:, 0].tolist())
-    np.testing.assert_allclose(boxes, [2, 200])
+    np.testing.assert_allclose(boxes, [0, 200])  # interpolated box at x 2..42 with safety margin
 
 
 def test_low_confidence_detection_continues_track_only():
@@ -174,3 +175,15 @@ def test_flickering_false_positive_is_not_extended():
     frames = [[det(0, 0, score=0.6)], [det(0, 0, score=0.6)]] + [[det(0, 0, score=0.3)]] * 6
     out = run(tracker, frames)
     assert [len(out[i]) for i in range(8)] == [1, 1, 0, 0, 0, 0, 0, 0]
+
+
+def test_safety_margin_grows_and_is_capped():
+    np.testing.assert_allclose(expand_box([0, 0, 40, 20], 0), [0, 0, 40, 20])
+    np.testing.assert_allclose(expand_box([0, 0, 40, 20], 2), [-4, -2, 44, 22])
+    np.testing.assert_allclose(expand_box([0, 0, 40, 20], 100), [-10, -5, 50, 25])
+
+
+def test_hold_is_limited_by_hold_frames():
+    tracker = FaceTracker(threshold=0.2, max_gap=10, hold_frames=2)
+    out = run(tracker, [[det(0, 0)]] * 5 + [[]] * 5)
+    assert [len(out[i]) for i in range(10)] == [1] * 7 + [0] * 3

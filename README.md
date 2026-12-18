@@ -62,9 +62,11 @@ usage: deface [--output O] [--thresh T] [--scale WxH] [--preview] [--boxes]
               [--replaceimg REPLACEIMG] [--mosaicsize width] [--keep-audio]
               [--ffmpeg-config FFMPEG_CONFIG] [--backend {auto,onnxrt,opencv}]
               [--execution-provider EP] [--version] [--keep-metadata]
-              [--tracking {on,off}] [--tracker {botsort,simple}]
+              [--projection {auto,flat,equirect}] [--tracking {on,off}]
+              [--tracker {botsort,simple}]
               [--tracking-cmc {sparseOptFlow,orb,sift,ecc,none}]
-              [--tracking-frames N] [--tracking-iou IOU] [--help]
+              [--tracking-frames N] [--tracking-hold SECONDS]
+              [--tracking-iou IOU] [--help]
               [input ...]
 
 Video anonymization by face detection
@@ -123,6 +125,14 @@ options:
                         is onnxrt.
   --version             Print version number and exit.
   --keep-metadata, -m   Keep metadata of the original image. Default : False.
+  --projection {auto,flat,equirect}
+                        Projection of the input. "equirect" is for 360 degree
+                        videos and photos in equirectangular projection: faces
+                        are detected in undistorted perspective views,
+                        tracking follows the camera rotation, and masks wrap
+                        around the left and right edge. "auto" treats inputs
+                        with an aspect ratio of exactly 2:1 as
+                        equirectangular. Default: "auto".
   --tracking {on,off}   Track faces over video frames, so that faces that are
                         briefly missed by the detector are still anonymized.
                         Default: "on".
@@ -138,11 +148,17 @@ options:
                         "sift" match image features, "ecc" is the most precise
                         but very slow, "none" disables it (for static
                         cameras). Default: "sparseOptFlow".
-  --tracking-frames N   Maximum number of consecutive frames in which a
-                        tracked face may be missed and still be anonymized (by
-                        interpolating between detections, or by holding the
-                        last known position). Output is delayed by N frames.
-                        Default: 3.
+  --tracking-frames N   Look-ahead buffer of the face tracking: maximum number
+                        of consecutive frames in which a tracked face may be
+                        missed and still be anonymized by interpolating
+                        between its detections, and how far backward tracking
+                        reaches. Output is delayed by N frames, and N frames
+                        are kept in memory. Default: 60.
+  --tracking-hold SECONDS
+                        How long a tracked face that is lost (and not found
+                        again) is still anonymized, following its predicted
+                        motion. Also limits how long a face is anonymized
+                        before it is first detected. Default: 0.5.
   --tracking-iou IOU    Minimum overlap (intersection over union) between a
                         detection and the predicted position of a tracked face
                         to consider them the same face. Lower values allow
@@ -222,19 +238,19 @@ To prevent this, `deface` tracks faces over video frames. Tracking is **enabled 
 
 Two trackers are available (`--tracker`):
 
-- **`botsort` (default)** is based on [BoT-SORT](https://github.com/NirAharon/BoT-SORT) (Aharon et al., *BoT-SORT: Robust Associations Multi-Pedestrian Tracking*, 2022), a state-of-the-art multi-object tracker that is also used by the tracking mode of Ultralytics YOLO. Its tracker code is ported into `deface` (MIT license, see [`deface/botsort`](deface/botsort)), without its person re-identification network.
-- **`simple`** is a lightweight tracker based on box overlap only. It works well for static or smoothly moving cameras, but loses faces when the camera shakes.
+- **`botsort` (default)** is based on [BoT-SORT](https://github.com/NirAharon/BoT-SORT) (Aharon et al., *BoT-SORT: Robust Associations Multi-Pedestrian Tracking*, 2022), a state-of-the-art multi-object tracker that is also used by the tracking mode of Ultralytics YOLO. Its tracker code is ported into `deface` (MIT license, see [`deface/botsort`](deface/botsort)), without its person re-identification network. It supports 360 degree video (see [360 degree videos and photos](#360-degree-videos-and-photos)).
+- **`simple`** is a lightweight tracker based on box overlap only. It works well for static or smoothly moving cameras, but loses faces when the camera shakes, and it does not support 360 degree video.
 
 #### How tracking works
 
-1. **Following faces over frames (BoT-SORT).** Every face gets a *track* with a Kalman filter that estimates its position, size and velocity, and predicts where the face will be in the next frame. Before matching, these predictions are corrected for camera motion: the motion of the whole image between two frames (pans, shakes, zoom) is estimated with sparse optical flow (`--tracking-cmc`). Detections are then assigned to the predicted tracks with optimal (Hungarian) matching on box overlap (`--tracking-iou`), so that two different people are not treated as the same face, even when they cross each other. A face that is lost is kept for about one second and gets its track back when it is found again.
+1. **Following faces over frames (BoT-SORT).** Every face gets a *track* with a Kalman filter that estimates its position, size and velocity, and predicts where the face will be in the next frame. Before matching, these predictions are corrected for camera motion: the motion of the whole image between two frames (pans, shakes, zoom) is estimated with sparse optical flow (`--tracking-cmc`); for 360 degree video, it is estimated as a 3D camera rotation. Detections are then assigned to the predicted tracks with optimal (Hungarian) matching on box overlap (`--tracking-iou`), so that two different people are not treated as the same face, even when they cross each other. A face that is lost keeps its track for at least one second and at least `--tracking-frames` frames, and gets it back when it is found again.
 2. **Using weak detections for known faces.** With tracking enabled, the detector runs at half of the `--thresh` value. Detections with a score between half of `--thresh` and `--thresh` are only used if they continue an existing track (in a second matching step, as in ByteTrack and BoT-SORT), which catches faces whose score drops briefly (e.g. during a head turn). New faces still need a score above `--thresh`, so this does not add false positives in other parts of the image.
-3. **Only trusting reliable tracks.** False positives (e.g. a bag or a pattern that looks a bit like a face) are typically detected confidently in a few frames only. A track is therefore only trusted if its face was detected with a score above `--thresh` in at least 2 frames, and in at least half of the frames the track spans. Weak detections and filled-in boxes (see below) are only used for trusted tracks. Detections with a score above `--thresh` are always anonymized, exactly as without tracking.
-4. **Filling gaps.** The output is written with a delay of `--tracking-frames` frames, so `deface` can look ahead before anonymizing a frame:
-   - If a face is detected in frame 1, missed in frame 2 and detected again in frame 3, its box in frame 2 is interpolated between the boxes of frames 1 and 3. With `botsort`, both boxes are first moved to frame 2 according to the estimated camera motion, so the box stays on the face when the camera moves. This works for gaps of up to `--tracking-frames` consecutive frames.
-   - If a face is not detected again (e.g. because the person left the picture or the detector lost them), it stays masked for a few frames: as many frames as the face was confidently detected, but at most `--tracking-frames`. With `botsort`, the mask follows the face's predicted motion and the camera motion during that time.
-   - If a filled-in box overlaps a face that was actually detected in the same frame, only the detected box is used, so faces are not masked twice.
-5. **Backward tracking.** When a new face is found, `deface` also looks back at the frames that are still in the look-ahead buffer. Weak detections of that face in earlier frames, which were not used yet because no track existed, are linked to the new track. In addition, its first box is masked backward over the frames before it was first detected (as many frames as it is confidently detected, at most `--tracking-frames`), following the camera motion. This covers faces at the very beginning of a video and faces that enter the picture, which the detector often only finds after a few frames.
+3. **Only trusting reliable tracks.** False positives (e.g. a bag or a pattern that looks a bit like a face) are typically detected confidently in a few frames only. A track is therefore only trusted if its face was detected with a score above `--thresh` in at least 2 frames, and in at least 25% (`botsort`) or 50% (`simple`) of the frames the track spans. Weak detections and estimated boxes (see below) are only used for trusted tracks. Detections with a score above `--thresh` are always anonymized, exactly as without tracking.
+4. **Filling gaps (look-ahead buffer).** The output is written with a delay of `--tracking-frames` frames (default: 60), so `deface` can look ahead before anonymizing a frame. If a face is detected in frame 1, missed in frames 2 to 4 and detected again in frame 5, its boxes in frames 2 to 4 are interpolated between the boxes of frames 1 and 5. With `botsort`, both boxes are first moved to the missing frame according to the estimated camera motion, so the box stays on the face when the camera moves. This works for gaps of up to `--tracking-frames` consecutive frames.
+5. **Following lost faces.** If a face is not detected again (e.g. because the person left the picture or turned away), it stays masked for up to `--tracking-hold` seconds (default: 0.5), but for at most as many frames as the face was confidently detected. With `botsort`, the mask follows the face's predicted motion (Kalman filter) and the camera motion during that time. This does not depend on the look-ahead buffer.
+6. **Backward tracking.** When a new face is found, `deface` also looks back at the frames that are still in the look-ahead buffer. Weak detections of that face in earlier frames, which were not used yet because no track existed, are linked to the new track. In addition, its first box is masked backward over the frames before it was first detected (as long as for lost faces, see above), following the camera motion. This covers faces at the very beginning of a video and faces that enter the picture, which the detector often only finds after a few frames.
+7. **Safety margin.** Estimated boxes (interpolated, predicted or held, not detected) are enlarged by 10% of their size per frame of distance to the nearest detection of the face, up to 50%. A slightly larger mask is better than a mask next to a fast moving or turning face.
+8. **No double masks.** If an estimated box overlaps a face that was actually detected in the same frame, only the detected box is used.
 
 #### Options
 
@@ -242,9 +258,10 @@ Option | Default | Description
 :--|:--|:--
 `--tracking {on,off}` | `on` | Enable or disable face tracking for videos. With `off`, every frame is processed independently, as in earlier versions of `deface`.
 `--tracker {botsort,simple}` | `botsort` | Tracking algorithm (see above).
-`--tracking-frames N` | `3` | Maximum number of consecutive frames in which a face may be missed and still be masked, by interpolation or by holding its first or last known position. This is also the output delay in frames, and the number of earlier frames that backward tracking can reach. `0` disables gap filling and backward tracking, but weak detections are still used for known faces.
+`--tracking-frames N` | `60` | Size of the look-ahead buffer: maximum number of consecutive frames in which a face may be missed and still be masked by interpolation, and how far backward tracking reaches. This is also the output delay in frames, and the number of frames kept in memory (see the limitations below). `0` disables gap filling and backward tracking.
+`--tracking-hold SECONDS` | `0.5` | How long a lost face (that is not found again) is still masked, following its predicted motion. Also limits how long a face is masked before it is first detected.
 `--tracking-iou IOU` | `0.2` (`botsort`), `0.3` (`simple`) | Minimum overlap between a detection and the predicted position of a track to consider them the same face. Lower values allow faster motion, higher values make confusing two nearby faces less likely.
-`--tracking-cmc {sparseOptFlow,orb,sift,ecc,none}` | `sparseOptFlow` | Camera motion compensation of the `botsort` tracker. `sparseOptFlow` is fast and robust. `sift` is about as accurate but 3x slower, `ecc` is slightly more accurate but very slow (about 0.8 s per frame), and `orb` is less reliable. Use `none` for videos from a static camera to save a little time.
+`--tracking-cmc {sparseOptFlow,orb,sift,ecc,none}` | `sparseOptFlow` | Camera motion compensation of the `botsort` tracker. `sparseOptFlow` is fast and robust. `sift` is about as accurate but 3x slower, `ecc` is slightly more accurate but very slow (about 0.8 s per frame), and `orb` is less reliable. Use `none` for videos from a static camera to save a little time. For 360 degree video, any value other than `none` uses the 3D camera rotation estimate.
 
 #### Examples
 
@@ -252,9 +269,13 @@ Use tracking with the default settings:
 
     $ deface myvideos/vid1.mp4
 
-Bridge longer detection gaps, for example in shaky or low-quality footage:
+Bridge even longer detection gaps, and keep masks on lost faces for one second:
 
-    $ deface myvideos/vid1.mp4 --tracking-frames 8
+    $ deface myvideos/vid1.mp4 --tracking-frames 120 --tracking-hold 1
+
+Use less memory for high resolution videos (shorter look-ahead buffer):
+
+    $ deface myvideos/vid1.mp4 --tracking-frames 15
 
 Allow faster face motion between frames (e.g. low frame rate videos):
 
@@ -271,25 +292,50 @@ Use the simple tracker, or disable tracking and process every frame independentl
 
 #### Comparison
 
-The following numbers were measured on two synthetic 40-frame videos made from [examples/city.jpg](examples/city.jpg) (about 22 faces per frame, every 5th frame motion-blurred): one with a smooth camera pan and one with a shaky handheld camera (random shifts of up to 25 pixels per frame). *Missed faces* counts faces that are not masked in a frame, *false masks* counts masks that do not cover a face (most of these are false detections that also occur without tracking).
+The following numbers were measured with the default settings on synthetic 40-frame videos made from [examples/city.jpg](examples/city.jpg), with every 5th frame motion-blurred: a smooth camera pan and a shaky handheld camera (random shifts of up to 25 pixels per frame), both 640x480 with about 22 faces per frame. *Missed faces* counts faces that are not masked in a frame, *false masks* counts masks that do not cover a face (most of these are false detections that also occur without tracking).
 
 Mode | Pan: missed faces | Pan: false masks | Shaky: missed faces | Shaky: false masks
 :--|--:|--:|--:|--:
 `--tracking off` | 19.6% | 35 | 18.7% | 21
-`--tracker simple` | 6.9% | 74 | 17.5% | 247
-`--tracker botsort` (default) | 6.6% | 60 | 4.0% | 23
+`--tracker simple` | 9.1% | 74 | 18.7% | 21
+`--tracker botsort` (default) | 6.6% | 65 | 0.3% | 26
 
-Tracking adds roughly 15 ms per frame (at 640x480 pixels) with the default settings, which is small compared with face detection.
+Tracking adds roughly 15 ms per frame (at 640x480 pixels) with the default settings, which is small compared with face detection. For results on 360 degree video, see the next section.
 
 #### Trade-offs and limitations
 
-- **Output delay:** Frames are written `--tracking-frames` frames late. For files this makes no difference. In the live camera preview (`deface cam`) it causes a small delay of about 0.1 seconds at 30 fps with the default setting.
-- **Masks can linger:** When a face disappears, its mask can stay in place for up to `--tracking-frames` frames (and appear up to `--tracking-frames` frames before a face is first detected). Larger values bridge longer gaps but also leave masks longer on places where a face no longer (or not yet) is.
-- **More masked regions:** Because weak detections and filled-in boxes are used for reliably tracked faces, slightly more regions are masked than without tracking. If the detector repeatedly finds the same non-face object, tracking treats it like a face and fills its gaps as well. Use `--tracking off` if you need the exact per-frame behaviour.
-- **Unreliable faces are not filled in:** A face that is confidently detected in fewer than half of the frames (e.g. very small or mostly hidden faces) is treated like a possible false positive: its confident detections are masked, but gaps between them are not filled. Lowering `--thresh` can help in that case.
-- **Gaps that are too long:** A face missed for more than `--tracking-frames` consecutive frames is not filled in. Increase `--tracking-frames` or lower `--thresh` in that case.
-- **Short buffers and new faces:** Backward tracking only reaches frames that are still in the look-ahead buffer, and only once the new face is trusted. With a small `--tracking-frames` value, the first frames of a new face may therefore not be masked. Larger values (e.g. `--tracking-frames 10`) work better for this.
+- **Output delay and memory:** Frames are written `--tracking-frames` frames late, and that many frames are kept in memory: 60 frames of a 1080p video take about 0.4 GB, 60 frames of a 5.7K 360 degree video (5760x2880) about 3 GB. `deface` prints a note when the buffer needs more than 2 GB; use a smaller `--tracking-frames` value if you run out of memory. In the live camera preview (`deface cam`), the delay is noticeable (2 seconds at 30 fps with the default setting).
+- **Masks can linger:** When a face disappears, its mask can stay in place for up to `--tracking-hold` seconds (and appear up to that long before a face is first detected). Larger values cover faces that are lost for longer, but also leave masks longer on places where a face no longer (or not yet) is.
+- **More masked regions:** Because weak detections and estimated boxes are used for reliably tracked faces, and estimated boxes get a safety margin, slightly more is masked than without tracking. If the detector repeatedly finds the same non-face object, tracking treats it like a face and fills its gaps as well. Use `--tracking off` if you need the exact per-frame behaviour.
+- **Unreliable faces are not filled in:** A face that is confidently detected in fewer than 25% (`botsort`) or 50% (`simple`) of the frames (e.g. very small or mostly hidden faces) is treated like a possible false positive: its confident detections are masked, but gaps between them are not filled. Lowering `--thresh` can help in that case.
+- **Gaps that are too long:** A face missed for more than `--tracking-frames` consecutive frames is not interpolated; it is only masked for `--tracking-hold` seconds after it was lost and before it is found again.
 - **No appearance model:** BoT-SORT can optionally recognize people by their appearance with a person re-identification network. This is not included, because that network is trained on whole bodies rather than faces and would require PyTorch. Faces are therefore followed by their motion only.
+
+### 360 degree videos and photos
+
+`deface` supports 360 degree videos and photos in equirectangular projection (the common format of 360 degree cameras, with an aspect ratio of 2:1). Inputs with an aspect ratio of exactly 2:1 are treated as equirectangular automatically (`--projection auto`); use `--projection equirect` or `--projection flat` to set it explicitly.
+
+Equirectangular frames need special handling:
+
+- **Distortion:** away from the horizon, faces are stretched horizontally (twice as wide at 60 degrees up or down), which the face detector was not trained for. `deface` therefore detects faces in 16 overlapping undistorted perspective views of the sphere (8 around the horizon, 4 looking up and 4 looking down, with a field of view of 90 degrees each) at the full resolution of the frame, and maps the detected boxes back to the equirectangular frame. This makes face detection about 3 times slower than on the plain frame. `--scale` is not used for the perspective views.
+- **The seam:** the left and right edges of the frame are neighbours. Faces on the edge are detected as a whole, masks that cross the edge are continued on the other side, and faces that cross the edge keep their track.
+- **Camera motion:** when a 360 degree camera turns, the content of the frame does not simply shift; it moves differently in every part of the frame. The `botsort` tracker therefore estimates the camera motion between frames as a 3D rotation (from sparse optical flow, with outliers such as moving people ignored), and moves predicted and estimated boxes with that rotation on the sphere.
+
+Example:
+
+    $ deface my360video.mp4
+    $ deface my360video.mp4 --projection equirect   # if the aspect ratio is not exactly 2:1
+
+Results on a synthetic 40-frame 360 degree video (2560x1280, the crowd photo placed three times around the sphere: on the seam, 45 degrees up and 20 degrees down, about 75 faces per frame, with a camera that keeps turning and shakes, and every 5th frame motion-blurred):
+
+Mode | Missed faces | False masks
+:--|--:|--:
+`--tracking off --projection flat` | 28.9% | 52
+`--tracking off` (360 degree detection) | 21.8% | 81
+`--projection flat` (tracking without 360 degree support) | 15.4% | 1548
+default (360 degree detection and tracking) | 2.3% | 119
+
+Without 360 degree support, the tracker misinterprets the camera rotation, which leaves many masks next to the faces.
 
 
 ## Hardware acceleration

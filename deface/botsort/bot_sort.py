@@ -1,7 +1,8 @@
 # Ported from BoT-SORT (https://github.com/NirAharon/BoT-SORT), MIT license,
 # Copyright (c) 2022 Nir Aharon. See LICENSE in this directory and __init__.py
 # for the list of changes. Here: FastReID removed, settings as keyword arguments,
-# configurable fuse_score, np.float replaced, and det_tlbr / last_warp added.
+# configurable fuse_score, np.float replaced, det_tlbr / last_warp added, and
+# support for custom camera motion compensation and wrapping (360 degree) frames.
 
 import numpy as np
 from collections import deque
@@ -14,6 +15,20 @@ from deface.botsort.kalman_filter import KalmanFilter
 
 class STrack(BaseTrack):
     shared_kalman = KalmanFilter()
+    # Image width for horizontally wrapping (360 degree) frames, or None (added for deface)
+    wrap_width = None
+
+    def _unwrap_measurement(self, xywh):
+        """Shift a measurement by a multiple of the frame width to be closest to the current state (added for deface)."""
+        if self.wrap_width and self.mean is not None:
+            xywh = np.array(xywh, dtype=float)
+            xywh[0] -= np.round((xywh[0] - self.mean[0]) / self.wrap_width) * self.wrap_width
+        return xywh
+
+    def _normalize_state(self):
+        """Keep the center of the state inside the frame for wrapping frames (added for deface)."""
+        if self.wrap_width and self.mean is not None:
+            self.mean[0] -= np.floor(self.mean[0] / self.wrap_width) * self.wrap_width
 
     def __init__(self, tlwh, score, feat=None, feat_history=50):
 
@@ -101,7 +116,9 @@ class STrack(BaseTrack):
 
     def re_activate(self, new_track, frame_id, new_id=False):
 
-        self.mean, self.covariance = self.kalman_filter.update(self.mean, self.covariance, self.tlwh_to_xywh(new_track.tlwh))
+        self.mean, self.covariance = self.kalman_filter.update(
+            self.mean, self.covariance, self._unwrap_measurement(self.tlwh_to_xywh(new_track.tlwh)))
+        self._normalize_state()
         self.det_tlbr = new_track.det_tlbr
         if new_track.curr_feat is not None:
             self.update_features(new_track.curr_feat)
@@ -126,7 +143,9 @@ class STrack(BaseTrack):
 
         new_tlwh = new_track.tlwh
 
-        self.mean, self.covariance = self.kalman_filter.update(self.mean, self.covariance, self.tlwh_to_xywh(new_tlwh))
+        self.mean, self.covariance = self.kalman_filter.update(
+            self.mean, self.covariance, self._unwrap_measurement(self.tlwh_to_xywh(new_tlwh)))
+        self._normalize_state()
         self.det_tlbr = new_track.det_tlbr
 
         if new_track.curr_feat is not None:
@@ -221,11 +240,16 @@ class BoTSORT(object):
         fuse_score: Multiply the IoU with the detection score in the first
             association step (the reference implementation does this unless
             ``mot20`` is set).
+        gmc: Custom camera motion compensation object with ``apply(img, dets)``
+            returning a transform and ``apply_to_stracks(stracks, transform)``
+            (added for deface, used for 360 degree video). Replaces ``cmc_method``.
+        wrap_width: Frame width for horizontally wrapping (360 degree) frames
+            (added for deface).
     """
 
     def __init__(self, track_high_thresh=0.6, track_low_thresh=0.1, new_track_thresh=0.7,
                  track_buffer=30, match_thresh=0.8, cmc_method='sparseOptFlow',
-                 frame_rate=30, fuse_score=True):
+                 frame_rate=30, fuse_score=True, gmc=None, wrap_width=None):
 
         self.tracked_stracks = []  # type: list[STrack]
         self.lost_stracks = []  # type: list[STrack]
@@ -244,7 +268,9 @@ class BoTSORT(object):
         self.max_time_lost = self.buffer_size
         self.kalman_filter = KalmanFilter()
 
-        self.gmc = GMC(method=cmc_method)
+        self.gmc = GMC(method=cmc_method) if gmc is None else gmc
+        self.wrap_width = wrap_width
+        STrack.wrap_width = wrap_width
         # Last estimated camera motion (2x3 affine transform from the previous frame
         # to the current one), added for deface
         self.last_warp = np.eye(2, 3)
@@ -311,11 +337,15 @@ class BoTSORT(object):
         # Fix camera motion
         warp = self.gmc.apply(img, dets)
         self.last_warp = warp
-        STrack.multi_gmc(strack_pool, warp)
-        STrack.multi_gmc(unconfirmed, warp)
+        if hasattr(self.gmc, 'apply_to_stracks'):
+            self.gmc.apply_to_stracks(strack_pool, warp)
+            self.gmc.apply_to_stracks(unconfirmed, warp)
+        else:
+            STrack.multi_gmc(strack_pool, warp)
+            STrack.multi_gmc(unconfirmed, warp)
 
         # Associate with high score detection boxes
-        ious_dists = matching.iou_distance(strack_pool, detections)
+        ious_dists = matching.iou_distance(strack_pool, detections, self.wrap_width)
 
         if self.fuse_score:
             ious_dists = matching.fuse_score(ious_dists, detections)
@@ -356,7 +386,7 @@ class BoTSORT(object):
             detections_second = []
 
         r_tracked_stracks = [strack_pool[i] for i in u_track if strack_pool[i].state == TrackState.Tracked]
-        dists = matching.iou_distance(r_tracked_stracks, detections_second)
+        dists = matching.iou_distance(r_tracked_stracks, detections_second, self.wrap_width)
         matches, u_track, u_detection_second = matching.linear_assignment(dists, thresh=0.5)
         for itracked, idet in matches:
             track = r_tracked_stracks[itracked]
@@ -376,7 +406,7 @@ class BoTSORT(object):
 
         '''Deal with unconfirmed tracks, usually tracks with only one beginning frame'''
         detections = [detections[i] for i in u_detection]
-        ious_dists = matching.iou_distance(unconfirmed, detections)
+        ious_dists = matching.iou_distance(unconfirmed, detections, self.wrap_width)
         if self.fuse_score:
             ious_dists = matching.fuse_score(ious_dists, detections)
 
@@ -414,7 +444,7 @@ class BoTSORT(object):
         self.lost_stracks.extend(lost_stracks)
         self.lost_stracks = sub_stracks(self.lost_stracks, self.removed_stracks)
         self.removed_stracks.extend(removed_stracks)
-        self.tracked_stracks, self.lost_stracks = remove_duplicate_stracks(self.tracked_stracks, self.lost_stracks)
+        self.tracked_stracks, self.lost_stracks = remove_duplicate_stracks(self.tracked_stracks, self.lost_stracks, self.wrap_width)
 
         # output_stracks = [track for track in self.tracked_stracks if track.is_activated]
         output_stracks = [track for track in self.tracked_stracks]
@@ -448,8 +478,8 @@ def sub_stracks(tlista, tlistb):
     return list(stracks.values())
 
 
-def remove_duplicate_stracks(stracksa, stracksb):
-    pdist = matching.iou_distance(stracksa, stracksb)
+def remove_duplicate_stracks(stracksa, stracksb, wrap_width=None):
+    pdist = matching.iou_distance(stracksa, stracksb, wrap_width)
     pairs = np.where(pdist < 0.15)
     dupa, dupb = list(), list()
     for p, q in zip(*pairs):

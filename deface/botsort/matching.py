@@ -1,7 +1,7 @@
 # Ported from BoT-SORT (https://github.com/NirAharon/BoT-SORT), MIT license,
 # Copyright (c) 2022 Nir Aharon. See LICENSE in this directory and __init__.py
 # for the list of changes. Here: lap and cython_bbox are replaced with scipy and
-# numpy, and np.float with float.
+# numpy, np.float with float, and iou_distance supports wrapping (360 degree) images.
 
 import numpy as np
 import scipy
@@ -111,11 +111,32 @@ def tlbr_expand(tlbr, scale=1.2):
     return tlbr
 
 
-def iou_distance(atracks, btracks):
+def ious_wrapped(atlbrs, btlbrs, wrap_width):
+    """IoU for boxes on a horizontally wrapping image (360 degree video, added for deface):
+    each box of b is compared with its copy (shifted by a multiple of wrap_width)
+    that is closest to the box of a."""
+    a = np.asarray(atlbrs, dtype=float).reshape(-1, 4)
+    b = np.asarray(btlbrs, dtype=float).reshape(-1, 4)
+    out = np.zeros((len(a), len(b)))
+    if out.size == 0:
+        return out
+    acx = (a[:, 0] + a[:, 2]) / 2
+    bcx = (b[:, 0] + b[:, 2]) / 2
+    for i in range(len(a)):
+        k = np.round((bcx - acx[i]) / wrap_width)
+        shifted = b.copy()
+        shifted[:, 0] -= k * wrap_width
+        shifted[:, 2] -= k * wrap_width
+        out[i] = bbox_ious(a[i:i + 1], shifted)[0]
+    return out
+
+
+def iou_distance(atracks, btracks, wrap_width=None):
     """
     Compute cost based on IoU
     :type atracks: list[STrack]
     :type btracks: list[STrack]
+    :param wrap_width: image width for horizontally wrapping (360 degree) images (added for deface)
 
     :rtype cost_matrix np.ndarray
     """
@@ -126,7 +147,10 @@ def iou_distance(atracks, btracks):
     else:
         atlbrs = [track.tlbr for track in atracks]
         btlbrs = [track.tlbr for track in btracks]
-    _ious = ious(atlbrs, btlbrs)
+    if wrap_width:
+        _ious = ious_wrapped(atlbrs, btlbrs, wrap_width)
+    else:
+        _ious = ious(atlbrs, btlbrs)
     cost_matrix = 1 - _ious
 
     return cost_matrix

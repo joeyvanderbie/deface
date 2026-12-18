@@ -26,7 +26,9 @@ The following mechanisms are combined:
    of ``max_gap`` frames. If a track is missed for up to ``max_gap`` frames and
    then found again, the box is linearly interpolated for the missed frames.
    If a track is not found again, its last known box is held for a number of
-   frames that grows with the number of detections (at most ``max_gap``).
+   frames that grows with the number of detections (at most ``hold_frames``).
+   Interpolated and held boxes get a safety margin that grows with the
+   distance to the nearest detection.
 5. **Backward tracking.** When a new track starts, unused weak detections in
    the buffered earlier frames are linked to it, and its first box is held
    backward, so that faces at the start of a video or entering the picture are
@@ -50,6 +52,20 @@ MIN_HIT_RATIO = 0.5
 VELOCITY_WINDOW = 5
 # Maximum assumed face speed per frame, relative to the face size
 MAX_SPEED = 0.5
+# Estimated boxes (interpolated, predicted or held, not detected) are enlarged by
+# this fraction of their size per frame of distance to the nearest detection of
+# the face, up to MAX_MARGIN, because their position is uncertain
+MARGIN_PER_FRAME = 0.1
+MAX_MARGIN = 0.5
+
+
+def expand_box(box: np.ndarray, frames_from_detection: int) -> np.ndarray:
+    """Enlarge an estimated box around its center by the safety margin for its distance to a detection."""
+    factor = 1.0 + min(MAX_MARGIN, MARGIN_PER_FRAME * max(0, frames_from_detection))
+    box = np.asarray(box[:4], dtype=np.float64)
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    hw, hh = (box[2] - box[0]) / 2 * factor, (box[3] - box[1]) / 2 * factor
+    return np.array([cx - hw, cy - hh, cx + hw, cy + hh])
 
 
 def box_iou(a: np.ndarray, b: np.ndarray) -> float:
@@ -132,12 +148,17 @@ class Track:
             return self.anchor(frame_idx) + self.velocity(backward=True) * (frame_idx - self.first_seen)
         return self.anchor(frame_idx) + self.velocity() * (frame_idx - self.last_seen)
 
-    def hold_frames(self, max_gap: int) -> int:
+    def hold_frames(self, hold_limit: int) -> int:
         """How many frames a box may be held: longer for faces that were detected more often."""
-        return min(max_gap, self.hits)
+        return min(hold_limit, self.hits)
 
-    def box_at(self, frame_idx: int, max_gap: int) -> Optional[Tuple[np.ndarray, float]]:
-        """Box for ``frame_idx``: observed, interpolated or held. None if the track does not cover it."""
+    def box_at(self, frame_idx: int, max_gap: int, hold_limit: Optional[int] = None) -> Optional[Tuple[np.ndarray, float]]:
+        """Box for ``frame_idx``: observed, interpolated or held. None if the track does not cover it.
+
+        Interpolated and held boxes are enlarged by a safety margin (see ``expand_box``).
+        """
+        if hold_limit is None:
+            hold_limit = max_gap
         obs = self.observations.get(frame_idx)
         if obs is not None and obs[1] >= self.threshold:
             # Confident detections are always used, as without tracking
@@ -149,8 +170,9 @@ class Track:
             return obs
         if frame_idx < self.first_seen:
             # Face is detected later: hold its first box backward
-            if self.first_seen - frame_idx <= self.hold_frames(max_gap):
-                return self.observations[self.first_seen]
+            if self.first_seen - frame_idx <= self.hold_frames(hold_limit):
+                box, score = self.observations[self.first_seen]
+                return expand_box(box, self.first_seen - frame_idx), score
             return None
         before = [f for f in self.observations if f < frame_idx]
         if not before:
@@ -163,11 +185,13 @@ class Track:
                 # Fill the gap by linear interpolation between both observations
                 (pbox, pscore), (nbox, nscore) = self.observations[prev_f], self.observations[next_f]
                 t = (frame_idx - prev_f) / (next_f - prev_f)
-                return pbox + t * (nbox - pbox), min(pscore, nscore)
+                box = pbox + t * (nbox - pbox)
+                return expand_box(box, min(frame_idx - prev_f, next_f - frame_idx)), min(pscore, nscore)
             return None
-        if frame_idx - prev_f <= self.hold_frames(max_gap):
+        if frame_idx - prev_f <= self.hold_frames(hold_limit):
             # Track was not found again: hold the last known box
-            return self.observations[prev_f]
+            box, score = self.observations[prev_f]
+            return expand_box(box, frame_idx - prev_f), score
         return None
 
     def prune(self, min_frame: int):
@@ -207,21 +231,25 @@ class FaceTracker:
         low_threshold_factor: The detector should run at
             ``threshold * low_threshold_factor``; detections between that and
             ``threshold`` are only used to continue existing tracks.
+        hold_frames: Maximum number of frames a face is still masked after (or
+            before) it was last (or first) detected. Defaults to ``max_gap``.
     """
 
     def __init__(
             self,
             threshold: float,
-            max_gap: int = 3,
+            max_gap: int = 60,
             iou_threshold: float = 0.3,
             max_center_distance: float = 0.5,
             low_threshold_factor: float = 0.5,
+            hold_frames: Optional[int] = None,
     ):
         if max_gap < 0:
             raise ValueError('max_gap must be >= 0')
         self.threshold = threshold
         self.low_threshold = threshold * low_threshold_factor
         self.max_gap = max_gap
+        self.hold_limit = max_gap if hold_frames is None else hold_frames
         self.iou_threshold = iou_threshold
         self.max_center_distance = max_center_distance
         self.tracks: List[Track] = []
@@ -322,7 +350,7 @@ class FaceTracker:
     def _finalize(self, frame_idx: int) -> np.ndarray:
         observed, filled = [], []
         for track in self.tracks:
-            res = track.box_at(frame_idx, self.max_gap)
+            res = track.box_at(frame_idx, self.max_gap, self.hold_limit)
             if res is not None:
                 box, score = res
                 (observed if frame_idx in track.observations else filled).append([*box, score])
@@ -335,12 +363,13 @@ class FaceTracker:
         return np.array(out, dtype=np.float32).reshape(-1, 5)
 
     def _cleanup(self):
-        # A track can affect frames up to last_seen + max_gap, which are released
-        # once frame last_seen + 2 * max_gap has been pushed.
-        self.tracks = [t for t in self.tracks if self._frame_idx - t.last_seen <= 2 * self.max_gap]
+        # A track can affect frames up to last_seen + max(max_gap, hold_limit), which
+        # are released max_gap frames later.
+        keep = self.max_gap + max(self.max_gap, self.hold_limit)
+        self.tracks = [t for t in self.tracks if self._frame_idx - t.last_seen <= keep]
         oldest_needed = self._pending[0] if self._pending else self._frame_idx + 1
         for t in self.tracks:
-            t.prune(oldest_needed - self.max_gap - 1)
+            t.prune(oldest_needed - max(self.max_gap + 1, self.hold_limit))
         for f in [f for f in self._unused if f < oldest_needed]:
             del self._unused[f]
 

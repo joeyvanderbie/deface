@@ -25,6 +25,11 @@ Changes compared with the original code:
   downscaling, which the original code did not do. Implausible estimates
   (scale outside 0.5-2 or a shift of more than half the frame, which the ORB
   mode can produce on blurred frames) are replaced with the identity transform.
+- Support for 360 degree video in equirectangular projection: a custom camera
+  motion compensation object can be passed (deface uses a 3D camera rotation
+  estimate, see ``deface.equirect.SphericalGMC``), and with ``wrap_width``
+  box overlaps and Kalman filter updates take the wrap-around at the left and
+  right edge of the frame into account.
 - Each track remembers the detection it was last updated with
   (``STrack.det_tlbr``), and the tracker exposes the last camera motion
   estimate (``BoTSORT.last_warp``) so that deface can use them for gap filling.

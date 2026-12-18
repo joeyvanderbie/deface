@@ -33,4 +33,18 @@ deface ${tmpdir}/video.mp4 -o ${tmpdir}/video_anonymized_simple.mp4 --tracker si
 deface ${tmpdir}/video.mp4 -o ${tmpdir}/video_anonymized_orb.mp4 --tracking-cmc orb --disable-progress-output
 deface ${tmpdir}/video.mp4 -o ${tmpdir}/video_anonymized_nocmc.mp4 --tracking-cmc none --disable-progress-output
 
+# 360 degree video in equirectangular projection (2:1, detected automatically): the
+# camera turns, so faces cross the left/right edge of the frame
+python -c "
+import sys, cv2, numpy as np, imageio.v2 as iio
+img = cv2.resize(iio.imread('./examples/city.jpg'), (1024, 512))
+writer = iio.get_writer(sys.argv[1], fps=10, codec='libx264', macro_block_size=1)
+for i in range(10):
+    writer.append_data(np.ascontiguousarray(np.roll(img, 40 * i, axis=1)))
+writer.close()
+" ${tmpdir}/video360.mp4
+deface ${tmpdir}/video360.mp4 -o ${tmpdir}/video360_anonymized.mp4 --disable-progress-output
+deface ${tmpdir}/video360.mp4 -o ${tmpdir}/video360_anonymized_flat.mp4 --projection flat --disable-progress-output
+deface ./examples/city.jpg -o ${tmpdir}/city_equirect.jpg --projection equirect
+
 # TODO: Add more tests (different EPs)

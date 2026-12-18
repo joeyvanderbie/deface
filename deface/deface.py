@@ -19,6 +19,7 @@ from deface import __version__
 from deface.centerface import CenterFace
 from deface.tracking import FaceTracker
 from deface.tracking_botsort import BotSortFaceTracker
+from deface.equirect import EquirectDetector, draw_wrapped, is_equirect_shape
 
 
 def scale_bb(x1, y1, x2, y2, mask_scale=1.0):
@@ -40,6 +41,10 @@ def draw_det(
         replaceimg = None,
         mosaicsize: int = 20
 ):
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        # Empty (or nearly empty) after clipping to the frame, e.g. an estimated box
+        # of a tracked face that has (almost) left the frame
+        return
     if replacewith == 'solid':
         cv2.rectangle(frame, (x1, y1), (x2, y2), ovcolor, -1)
     elif replacewith == 'blur':
@@ -81,12 +86,27 @@ def draw_det(
 
 def anonymize_frame(
         dets, frame, mask_scale,
-        replacewith, ellipse, draw_scores, replaceimg, mosaicsize
+        replacewith, ellipse, draw_scores, replaceimg, mosaicsize,
+        wrap: bool = False,
 ):
+    """Anonymize the detected regions of a frame.
+
+    With ``wrap`` (360 degree frames in equirectangular projection), boxes may
+    extend beyond the left or right edge and continue on the other side.
+    """
     for i, det in enumerate(dets):
         boxes, score = det[:4], det[4]
         x1, y1, x2, y2 = boxes.astype(int)
         x1, y1, x2, y2 = scale_bb(x1, y1, x2, y2, mask_scale)
+        if wrap:
+            def draw(img, bx1, by1, bx2, by2, score=score, i=i):
+                draw_det(
+                    img, score, i, bx1, by1, bx2, by2,
+                    replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
+                    replaceimg=replaceimg, mosaicsize=mosaicsize
+                )
+            draw_wrapped(frame, (x1, y1, x2, y2), draw)
+            continue
         # Clip bb coordinates to valid frame region
         y1, y2 = max(0, y1), min(frame.shape[0] - 1, y2)
         x1, x2 = max(0, x1), min(frame.shape[1] - 1, x2)
@@ -98,6 +118,20 @@ def anonymize_frame(
             replaceimg=replaceimg,
             mosaicsize=mosaicsize
         )
+
+
+def resolve_projection(projection: str, shape) -> str:
+    """'flat' or 'equirect' for a frame shape; 'auto' treats 2:1 frames as 360 degree equirectangular."""
+    if projection == 'auto':
+        return 'equirect' if is_equirect_shape(shape) else 'flat'
+    return projection
+
+
+def make_detector(centerface: CenterFace, projection: str, shape):
+    """Face detection function ``detect(frame, threshold) -> (dets, landmarks)`` for a projection."""
+    if projection == 'equirect':
+        return EquirectDetector(centerface, shape[1], shape[0])
+    return centerface
 
 
 def cam_read_iter(reader):
@@ -123,10 +157,12 @@ def video_detect(
         mosaicsize: int = 20,
         disable_progress_output = False,
         tracking: bool = True,
-        tracking_frames: int = 3,
+        tracking_frames: int = 60,
         tracking_iou: float = None,
         tracker_type: str = 'botsort',
         tracking_cmc: str = 'sparseOptFlow',
+        tracking_hold: float = 0.5,
+        projection: str = 'auto',
 ):
     try:
         if 'fps' in ffmpeg_config:
@@ -166,12 +202,19 @@ def video_detect(
             opath, format='FFMPEG', mode='I', **_ffmpeg_config
         )
 
+    width, height = meta['size']
+    projection = resolve_projection(projection, (height, width))
+    if projection == 'equirect':
+        print('Treating input as 360 degree video in equirectangular projection.')
+    detect = make_detector(centerface, projection, (height, width))
+    fps = meta.get('fps', 30)
+
     def emit(frame, dets) -> bool:
         """Anonymize and output a frame. Returns False if the user quit the preview."""
         anonymize_frame(
             dets, frame, mask_scale=mask_scale,
             replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
-            replaceimg=replaceimg, mosaicsize=mosaicsize
+            replaceimg=replaceimg, mosaicsize=mosaicsize, wrap=projection == 'equirect'
         )
 
         if opath is not None:
@@ -187,14 +230,18 @@ def video_detect(
     if tracking and tracker_type == 'botsort':
         tracker = BotSortFaceTracker(
             threshold=threshold, max_gap=tracking_frames, iou_threshold=tracking_iou,
-            cmc_method=tracking_cmc, frame_rate=meta.get('fps', 30)
+            cmc_method=tracking_cmc, frame_rate=fps, hold_seconds=tracking_hold,
+            projection=projection, frame_size=(width, height),
         )
         detect_threshold = tracker.low_threshold
         frame_buffer = deque()  # Frames waiting for the tracker to finalize their detections
     elif tracking:
+        if projection == 'equirect':
+            print('Note: the "simple" tracker does not support 360 degree video; use "--tracker botsort".')
         tracker = FaceTracker(
             threshold=threshold, max_gap=tracking_frames,
-            iou_threshold=0.3 if tracking_iou is None else tracking_iou
+            iou_threshold=0.3 if tracking_iou is None else tracking_iou,
+            hold_frames=int(round(tracking_hold * (fps or 30))),
         )
         detect_threshold = tracker.low_threshold
         frame_buffer = deque()  # Frames waiting for the tracker to finalize their detections
@@ -202,10 +249,17 @@ def video_detect(
         tracker = None
         detect_threshold = threshold
 
+    if tracker is not None:
+        buffer_bytes = (tracking_frames + 1) * width * height * 3
+        if buffer_bytes > 2 * 1024 ** 3:
+            print(f'Note: tracking keeps {tracking_frames + 1} frames in memory '
+                  f'(about {buffer_bytes / 1024 ** 3:.1f} GB at this resolution). '
+                  f'Use a lower --tracking-frames value if you run out of memory.')
+
     keep_going = True
     for frame in read_iter:
         # Perform network inference, get bb dets but discard landmark predictions
-        dets, _ = centerface(frame, threshold=detect_threshold)
+        dets, _ = detect(frame, threshold=detect_threshold)
 
         if tracker is None:
             keep_going = emit(frame, dets)
@@ -242,8 +296,12 @@ def image_detect(
         keep_metadata: bool,
         replaceimg = None,
         mosaicsize: int = 20,
+        projection: str = 'auto',
 ):
     frame = iio.imread(ipath)
+    projection = resolve_projection(projection, frame.shape)
+    if projection == 'equirect':
+        print('Treating input as 360 degree image in equirectangular projection.')
 
     if keep_metadata:
         # Source image EXIF metadata retrieval via imageio V3 lib
@@ -251,12 +309,12 @@ def image_detect(
         exif_dict = metadata.get("exif", None)
 
     # Perform network inference, get bb dets but discard landmark predictions
-    dets, _ = centerface(frame, threshold=threshold)
+    dets, _ = make_detector(centerface, projection, frame.shape)(frame, threshold=threshold)
 
     anonymize_frame(
         dets, frame, mask_scale=mask_scale,
         replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
-        replaceimg=replaceimg, mosaicsize=mosaicsize
+        replaceimg=replaceimg, mosaicsize=mosaicsize, wrap=projection == 'equirect'
     )
 
     if enable_preview:
@@ -371,6 +429,9 @@ def parse_cli_args():
         '--keep-metadata', '-m', default=False, action='store_true',
         help='Keep metadata of the original image. Default : False.')
     parser.add_argument(
+        '--projection', default='auto', choices=['auto', 'flat', 'equirect'],
+        help='Projection of the input. "equirect" is for 360 degree videos and photos in equirectangular projection: faces are detected in undistorted perspective views, tracking follows the camera rotation, and masks wrap around the left and right edge. "auto" treats inputs with an aspect ratio of exactly 2:1 as equirectangular. Default: "auto".')
+    parser.add_argument(
         '--tracking', default='on', choices=['on', 'off'],
         help='Track faces over video frames, so that faces that are briefly missed by the detector are still anonymized. Default: "on".')
     parser.add_argument(
@@ -380,8 +441,11 @@ def parse_cli_args():
         '--tracking-cmc', default='sparseOptFlow', choices=['sparseOptFlow', 'orb', 'sift', 'ecc', 'none'],
         help='Camera motion compensation method of the "botsort" tracker. "sparseOptFlow" is fast and robust, "orb" and "sift" match image features, "ecc" is the most precise but very slow, "none" disables it (for static cameras). Default: "sparseOptFlow".')
     parser.add_argument(
-        '--tracking-frames', default=3, type=int, metavar='N',
-        help='Maximum number of consecutive frames in which a tracked face may be missed and still be anonymized (by interpolating between detections, or by holding the last known position). Output is delayed by N frames. Default: 3.')
+        '--tracking-frames', default=60, type=int, metavar='N',
+        help='Look-ahead buffer of the face tracking: maximum number of consecutive frames in which a tracked face may be missed and still be anonymized by interpolating between its detections, and how far backward tracking reaches. Output is delayed by N frames, and N frames are kept in memory. Default: 60.')
+    parser.add_argument(
+        '--tracking-hold', default=0.5, type=float, metavar='SECONDS',
+        help='How long a tracked face that is lost (and not found again) is still anonymized, following its predicted motion. Also limits how long a face is anonymized before it is first detected. Default: 0.5.')
     parser.add_argument(
         '--tracking-iou', default=None, type=float, metavar='IOU',
         help='Minimum overlap (intersection over union) between a detection and the predicted position of a tracked face to consider them the same face. Lower values allow faster motion but increase the risk of confusing faces. Default: 0.2 for "botsort", 0.3 for "simple".')
@@ -396,6 +460,8 @@ def parse_cli_args():
 
     if args.tracking_frames < 0:
         parser.error('--tracking-frames must be >= 0')
+    if args.tracking_hold < 0:
+        parser.error('--tracking-hold must be >= 0')
 
     if args.input == ['cam']:  # Shortcut for webcam demo with live preview
         args.input = ['<video0>']
@@ -440,6 +506,8 @@ def main():
     tracking_iou = args.tracking_iou
     tracker_type = args.tracker
     tracking_cmc = args.tracking_cmc
+    tracking_hold = args.tracking_hold
+    projection = args.projection
 
     if in_shape is not None:
         w, h = in_shape.split('x')
@@ -492,6 +560,8 @@ def main():
                 tracking_iou=tracking_iou,
                 tracker_type=tracker_type,
                 tracking_cmc=tracking_cmc,
+                tracking_hold=tracking_hold,
+                projection=projection,
             )
         elif filetype == 'image':
             image_detect(
@@ -506,7 +576,8 @@ def main():
                 enable_preview=enable_preview,
                 keep_metadata=keep_metadata,
                 replaceimg=replaceimg,
-                mosaicsize=mosaicsize
+                mosaicsize=mosaicsize,
+                projection=projection,
             )
         elif filetype is None:
             print(f'Can\'t determine file type of file {ipath}. Skipping...')
