@@ -29,5 +29,8 @@ writer.close()
 deface ${tmpdir}/video.mp4 -o ${tmpdir}/video_anonymized.mp4 --disable-progress-output
 deface ${tmpdir}/video.mp4 -o ${tmpdir}/video_anonymized_notracking.mp4 --tracking off --disable-progress-output
 deface ${tmpdir}/video.mp4 -o ${tmpdir}/video_anonymized_tracking5.mp4 --tracking-frames 5 --disable-progress-output
+deface ${tmpdir}/video.mp4 -o ${tmpdir}/video_anonymized_simple.mp4 --tracker simple --disable-progress-output
+deface ${tmpdir}/video.mp4 -o ${tmpdir}/video_anonymized_orb.mp4 --tracking-cmc orb --disable-progress-output
+deface ${tmpdir}/video.mp4 -o ${tmpdir}/video_anonymized_nocmc.mp4 --tracking-cmc none --disable-progress-output
 
 # TODO: Add more tests (different EPs)

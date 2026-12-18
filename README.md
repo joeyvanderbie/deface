@@ -62,8 +62,9 @@ usage: deface [--output O] [--thresh T] [--scale WxH] [--preview] [--boxes]
               [--replaceimg REPLACEIMG] [--mosaicsize width] [--keep-audio]
               [--ffmpeg-config FFMPEG_CONFIG] [--backend {auto,onnxrt,opencv}]
               [--execution-provider EP] [--version] [--keep-metadata]
-              [--tracking {on,off}] [--tracking-frames N] [--tracking-iou IOU]
-              [--help]
+              [--tracking {on,off}] [--tracker {botsort,simple}]
+              [--tracking-cmc {sparseOptFlow,orb,sift,ecc,none}]
+              [--tracking-frames N] [--tracking-iou IOU] [--help]
               [input ...]
 
 Video anonymization by face detection
@@ -125,15 +126,28 @@ options:
   --tracking {on,off}   Track faces over video frames, so that faces that are
                         briefly missed by the detector are still anonymized.
                         Default: "on".
+  --tracker {botsort,simple}
+                        Face tracking algorithm. "botsort" uses BoT-SORT
+                        (Kalman filter motion model, camera motion
+                        compensation and optimal two-stage matching), "simple"
+                        uses a lightweight tracker based on box overlap only.
+                        Default: "botsort".
+  --tracking-cmc {sparseOptFlow,orb,sift,ecc,none}
+                        Camera motion compensation method of the "botsort"
+                        tracker. "sparseOptFlow" is fast and robust, "orb" and
+                        "sift" match image features, "ecc" is the most precise
+                        but very slow, "none" disables it (for static
+                        cameras). Default: "sparseOptFlow".
   --tracking-frames N   Maximum number of consecutive frames in which a
                         tracked face may be missed and still be anonymized (by
                         interpolating between detections, or by holding the
                         last known position). Output is delayed by N frames.
                         Default: 3.
   --tracking-iou IOU    Minimum overlap (intersection over union) between a
-                        detection and a tracked face to consider them the same
-                        face. Lower values allow faster motion but increase
-                        the risk of confusing faces. Default: 0.3.
+                        detection and the predicted position of a tracked face
+                        to consider them the same face. Lower values allow
+                        faster motion but increase the risk of confusing
+                        faces. Default: 0.2 for "botsort", 0.3 for "simple".
   --help, -h            Show this help message and exit.
 ```
 
@@ -206,26 +220,31 @@ If the results at this fairly low resolution are not good enough, detection at 7
 The face detector looks at each video frame on its own. Because of motion blur, a head turn, partial occlusion or lighting changes, it can miss a face for a single frame or a few frames, which would leave that face briefly visible in the output.
 To prevent this, `deface` tracks faces over video frames. Tracking is **enabled by default** for video files and camera inputs. Photos are not affected.
 
+Two trackers are available (`--tracker`):
+
+- **`botsort` (default)** is based on [BoT-SORT](https://github.com/NirAharon/BoT-SORT) (Aharon et al., *BoT-SORT: Robust Associations Multi-Pedestrian Tracking*, 2022), a state-of-the-art multi-object tracker that is also used by the tracking mode of Ultralytics YOLO. Its tracker code is ported into `deface` (MIT license, see [`deface/botsort`](deface/botsort)), without its person re-identification network.
+- **`simple`** is a lightweight tracker based on box overlap only. It works well for static or smoothly moving cameras, but loses faces when the camera shakes.
+
 #### How tracking works
 
-1. **Linking detections into tracks.** Every detected face starts or continues a *track*. For each new frame, the expected position of every track is predicted from its recent positions (assuming constant motion, estimated over the last few detections so that jittery boxes do not throw it off). A detection is assigned to a track if its box overlaps the predicted or the last known box by at least `--tracking-iou` (intersection over union), or if the distance between both box centers is small compared with the face size (at most half the face size; this limit grows slightly the longer a face has been missed). Detections that fail both tests are never assigned to the track, which ensures that two different people are not treated as the same face. If several detections qualify, the best matching pairs are assigned first.
-2. **Using weak detections for known faces.** With tracking enabled, the detector runs at half of the `--thresh` value. Detections with a score between half of `--thresh` and `--thresh` are only used if they continue an existing track, which catches faces whose score drops briefly (e.g. during a head turn). New faces still need a score of at least `--thresh`, so this does not add false positives in other parts of the image.
-3. **Only trusting reliable tracks.** False positives (e.g. a bag or a pattern that looks a bit like a face) are typically detected confidently in a few frames only. A track is therefore only trusted if its face was detected with a score of at least `--thresh` in at least 2 frames, and in at least half of the frames the track spans. Weak detections and filled-in boxes (see below) are only used for trusted tracks. Detections with a score of at least `--thresh` are always anonymized, exactly as without tracking.
+1. **Following faces over frames (BoT-SORT).** Every face gets a *track* with a Kalman filter that estimates its position, size and velocity, and predicts where the face will be in the next frame. Before matching, these predictions are corrected for camera motion: the motion of the whole image between two frames (pans, shakes, zoom) is estimated with sparse optical flow (`--tracking-cmc`). Detections are then assigned to the predicted tracks with optimal (Hungarian) matching on box overlap (`--tracking-iou`), so that two different people are not treated as the same face, even when they cross each other. A face that is lost is kept for about one second and gets its track back when it is found again.
+2. **Using weak detections for known faces.** With tracking enabled, the detector runs at half of the `--thresh` value. Detections with a score between half of `--thresh` and `--thresh` are only used if they continue an existing track (in a second matching step, as in ByteTrack and BoT-SORT), which catches faces whose score drops briefly (e.g. during a head turn). New faces still need a score above `--thresh`, so this does not add false positives in other parts of the image.
+3. **Only trusting reliable tracks.** False positives (e.g. a bag or a pattern that looks a bit like a face) are typically detected confidently in a few frames only. A track is therefore only trusted if its face was detected with a score above `--thresh` in at least 2 frames, and in at least half of the frames the track spans. Weak detections and filled-in boxes (see below) are only used for trusted tracks. Detections with a score above `--thresh` are always anonymized, exactly as without tracking.
 4. **Filling gaps.** The output is written with a delay of `--tracking-frames` frames, so `deface` can look ahead before anonymizing a frame:
-   - If a face is detected in frame 1, missed in frame 2 and detected again in frame 3, its box in frame 2 is interpolated between the boxes of frames 1 and 3. This works for gaps of up to `--tracking-frames` consecutive frames.
-   - If a face is not detected again (e.g. because the person left the picture or the detector lost them), its last known box remains masked for a few frames: as many frames as the face was confidently detected, but at most `--tracking-frames`. This errs on the side of privacy without leaving masks behind for long.
+   - If a face is detected in frame 1, missed in frame 2 and detected again in frame 3, its box in frame 2 is interpolated between the boxes of frames 1 and 3. With `botsort`, both boxes are first moved to frame 2 according to the estimated camera motion, so the box stays on the face when the camera moves. This works for gaps of up to `--tracking-frames` consecutive frames.
+   - If a face is not detected again (e.g. because the person left the picture or the detector lost them), it stays masked for a few frames: as many frames as the face was confidently detected, but at most `--tracking-frames`. With `botsort`, the mask follows the face's predicted motion and the camera motion during that time.
    - If a filled-in box overlaps a face that was actually detected in the same frame, only the detected box is used, so faces are not masked twice.
-5. **Backward tracking.** When a new face is found, `deface` also looks back at the frames that are still in the look-ahead buffer. Weak detections of that face in earlier frames, which were not used yet because no track existed, are linked to the new track. In addition, its first box is masked backward over the frames before it was first detected (as many frames as it is confidently detected, at most `--tracking-frames`). This covers faces at the very beginning of a video and faces that enter the picture, which the detector often only finds after a few frames.
-
-A track ends when its face has not been detected for more than `--tracking-frames` frames. If the face is detected again later, a new track is started.
+5. **Backward tracking.** When a new face is found, `deface` also looks back at the frames that are still in the look-ahead buffer. Weak detections of that face in earlier frames, which were not used yet because no track existed, are linked to the new track. In addition, its first box is masked backward over the frames before it was first detected (as many frames as it is confidently detected, at most `--tracking-frames`), following the camera motion. This covers faces at the very beginning of a video and faces that enter the picture, which the detector often only finds after a few frames.
 
 #### Options
 
 Option | Default | Description
 :--|:--|:--
 `--tracking {on,off}` | `on` | Enable or disable face tracking for videos. With `off`, every frame is processed independently, as in earlier versions of `deface`.
+`--tracker {botsort,simple}` | `botsort` | Tracking algorithm (see above).
 `--tracking-frames N` | `3` | Maximum number of consecutive frames in which a face may be missed and still be masked, by interpolation or by holding its first or last known position. This is also the output delay in frames, and the number of earlier frames that backward tracking can reach. `0` disables gap filling and backward tracking, but weak detections are still used for known faces.
-`--tracking-iou IOU` | `0.3` | Minimum overlap between a detection and the predicted position of a track to consider them the same face. Lower values allow faster motion, higher values make confusing two nearby faces less likely.
+`--tracking-iou IOU` | `0.2` (`botsort`), `0.3` (`simple`) | Minimum overlap between a detection and the predicted position of a track to consider them the same face. Lower values allow faster motion, higher values make confusing two nearby faces less likely.
+`--tracking-cmc {sparseOptFlow,orb,sift,ecc,none}` | `sparseOptFlow` | Camera motion compensation of the `botsort` tracker. `sparseOptFlow` is fast and robust. `sift` is about as accurate but 3x slower, `ecc` is slightly more accurate but very slow (about 0.8 s per frame), and `orb` is less reliable. Use `none` for videos from a static camera to save a little time.
 
 #### Examples
 
@@ -237,23 +256,40 @@ Bridge longer detection gaps, for example in shaky or low-quality footage:
 
     $ deface myvideos/vid1.mp4 --tracking-frames 8
 
-Allow faster face motion between frames (e.g. low frame rate videos or fast camera pans):
+Allow faster face motion between frames (e.g. low frame rate videos):
 
-    $ deface myvideos/vid1.mp4 --tracking-iou 0.15
+    $ deface myvideos/vid1.mp4 --tracking-iou 0.1
 
-Disable tracking and process every frame independently:
+Video from a static camera (e.g. a surveillance camera), without camera motion compensation:
 
+    $ deface myvideos/vid1.mp4 --tracking-cmc none
+
+Use the simple tracker, or disable tracking and process every frame independently:
+
+    $ deface myvideos/vid1.mp4 --tracker simple
     $ deface myvideos/vid1.mp4 --tracking off
+
+#### Comparison
+
+The following numbers were measured on two synthetic 40-frame videos made from [examples/city.jpg](examples/city.jpg) (about 22 faces per frame, every 5th frame motion-blurred): one with a smooth camera pan and one with a shaky handheld camera (random shifts of up to 25 pixels per frame). *Missed faces* counts faces that are not masked in a frame, *false masks* counts masks that do not cover a face (most of these are false detections that also occur without tracking).
+
+Mode | Pan: missed faces | Pan: false masks | Shaky: missed faces | Shaky: false masks
+:--|--:|--:|--:|--:
+`--tracking off` | 19.6% | 35 | 18.7% | 21
+`--tracker simple` | 6.9% | 74 | 17.5% | 247
+`--tracker botsort` (default) | 6.6% | 60 | 4.0% | 23
+
+Tracking adds roughly 15 ms per frame (at 640x480 pixels) with the default settings, which is small compared with face detection.
 
 #### Trade-offs and limitations
 
 - **Output delay:** Frames are written `--tracking-frames` frames late. For files this makes no difference. In the live camera preview (`deface cam`) it causes a small delay of about 0.1 seconds at 30 fps with the default setting.
 - **Masks can linger:** When a face disappears, its mask can stay in place for up to `--tracking-frames` frames (and appear up to `--tracking-frames` frames before a face is first detected). Larger values bridge longer gaps but also leave masks longer on places where a face no longer (or not yet) is.
-- **More masked regions:** Because weak detections and filled-in boxes are used for reliably tracked faces, slightly more regions are masked than without tracking. Use `--tracking off` if you need the exact per-frame behaviour.
+- **More masked regions:** Because weak detections and filled-in boxes are used for reliably tracked faces, slightly more regions are masked than without tracking. If the detector repeatedly finds the same non-face object, tracking treats it like a face and fills its gaps as well. Use `--tracking off` if you need the exact per-frame behaviour.
 - **Unreliable faces are not filled in:** A face that is confidently detected in fewer than half of the frames (e.g. very small or mostly hidden faces) is treated like a possible false positive: its confident detections are masked, but gaps between them are not filled. Lowering `--thresh` can help in that case.
 - **Gaps that are too long:** A face missed for more than `--tracking-frames` consecutive frames is not filled in. Increase `--tracking-frames` or lower `--thresh` in that case.
 - **Short buffers and new faces:** Backward tracking only reaches frames that are still in the look-ahead buffer, and only once the new face is trusted. With a small `--tracking-frames` value, the first frames of a new face may therefore not be masked. Larger values (e.g. `--tracking-frames 10`) work better for this.
-- **Fast motion:** Faces that move more than roughly half their size between frames may not be linked to their track. Their detections are still masked, but gaps in them are not filled. Lowering `--tracking-iou` can help.
+- **No appearance model:** BoT-SORT can optionally recognize people by their appearance with a person re-identification network. This is not included, because that network is trained on whole bodies rather than faces and would require PyTorch. Faces are therefore followed by their motion only.
 
 
 ## Hardware acceleration
@@ -294,12 +330,13 @@ If you your setup doesn't fit with these recommendations, look into the availabl
 The included face detection system is based on CenterFace ([code](https://github.com/Star-Clouds/centerface), [paper](https://arxiv.org/abs/1911.03599)), a deep neural network optimized for fast but reliable detection of human faces in photos.
 The network was trained on the [WIDER FACE](http://shuoyang1213.me/WIDERFACE/) dataset, which contains annotated photos showing faces in a wide variety of scales, poses and occlusions.
 
-Although the face detector is originally intended to be used for normal 2D images, `deface` can also use it to detect faces in video data by analyzing each video frame and linking the detections over frames with a lightweight tracker (see [Face tracking in videos](#face-tracking-in-videos)).
+Although the face detector is originally intended to be used for normal 2D images, `deface` can also use it to detect faces in video data by analyzing each video frame and linking the detections over frames with the BoT-SORT multi-object tracker (see [Face tracking in videos](#face-tracking-in-videos)).
 The face bounding boxes predicted by the CenterFace detector are then used as masks to determine where to apply anonymization filters.
 
 
 ## Credits
 
+- The face tracker is based on [BoT-SORT](https://github.com/NirAharon/BoT-SORT) by Nir Aharon, Roy Orfaig and Ben-Zion Bobrovsky (MIT license), whose tracker code is included in [`deface/botsort`](deface/botsort) with modifications.
 - `centerface.py` is based on https://github.com/Star-Clouds/centerface (revision [8c39a49](https://github.com/Star-Clouds/CenterFace/tree/8c39a497afb78fb2c064eb84bf010c273bb7d3ce)),
   [released under MIT license](https://github.com/Star-Clouds/CenterFace/blob/36afed/LICENSE)
 - The included model file `centerface.onnx` is an unmodified copy of the [`centerface_bnmerged.onnx`](https://github.com/Star-Clouds/CenterFace/blob/b82ec0c4844e89fd5a0305986aed9bdf33c72585/models/onnx/centerface_bnmerged.onnx) from https://github.com/Star-Clouds/centerface

@@ -344,12 +344,14 @@ class FaceTracker:
         for f in [f for f in self._unused if f < oldest_needed]:
             del self._unused[f]
 
-    def update(self, dets) -> List[Tuple[int, np.ndarray]]:
+    def update(self, dets, frame=None) -> List[Tuple[int, np.ndarray]]:
         """Add detections for the next frame.
 
         Args:
             dets: Array of shape (N, 5) with rows (x1, y1, x2, y2, score),
                 as returned by CenterFace (run at ``self.low_threshold``).
+            frame: The frame image. Not used by this tracker; accepted for
+                compatibility with :class:`deface.tracking_botsort.BotSortFaceTracker`.
 
         Returns:
             List of ``(frame_idx, dets)`` for frames that are now final, in

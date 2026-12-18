@@ -1,0 +1,178 @@
+import numpy as np
+import pytest
+
+from deface.botsort import BoTSORT
+from deface.botsort.gmc import GMC
+from deface.botsort.matching import bbox_ious, linear_assignment
+from deface.tracking_botsort import BotSortFaceTracker, warp_box
+
+
+def det(x, y, size=40, score=0.9):
+    return [x, y, x + size, y + size, score]
+
+
+def textured_frames(shifts, size=(240, 320), seed=0):
+    """Frames of a random texture, moved by the given cumulative (dx, dy) camera shifts."""
+    rng = np.random.default_rng(seed)
+    big = (rng.random((size[0] + 200, size[1] + 200)) * 255).astype(np.uint8)
+    big = np.repeat(big[:, :, None], 3, axis=2)
+    frames = []
+    for dx, dy in shifts:
+        # Camera moves by (-dx, -dy), so image content moves by (dx, dy)
+        frames.append(np.ascontiguousarray(big[100 - dy:100 - dy + size[0], 100 - dx:100 - dx + size[1]]))
+    return frames
+
+
+def run(tracker, dets_per_frame, frames=None):
+    out = {}
+    if frames is None:
+        frames = [np.zeros((240, 320, 3), np.uint8)] * len(dets_per_frame)
+    for dets, frame in zip(dets_per_frame, frames):
+        out.update(dict(tracker.update(np.array(dets, dtype=np.float32).reshape(-1, 5), frame)))
+    out.update(dict(tracker.flush()))
+    assert sorted(out) == list(range(len(dets_per_frame)))
+    return out
+
+
+# Ported BoT-SORT components
+
+def test_linear_assignment_is_optimal_and_respects_threshold():
+    matches, ua, ub = linear_assignment(np.array([[0.5, 0.6], [0.55, 0.9]]), thresh=0.8)
+    assert sorted(map(tuple, matches)) == [(0, 1), (1, 0)]
+    matches, ua, ub = linear_assignment(np.array([[0.1, 0.9], [0.2, 0.95]]), thresh=0.8)
+    assert list(map(tuple, matches)) == [(0, 0)]
+    assert list(ua) == [1] and list(ub) == [1]
+    matches, ua, ub = linear_assignment(np.zeros((0, 3)), thresh=0.8)
+    assert len(matches) == 0 and list(ub) == [0, 1, 2]
+
+
+def test_bbox_ious():
+    ious = bbox_ious([[0, 0, 9, 9]], [[5, 0, 14, 9], [20, 20, 30, 30]])
+    np.testing.assert_allclose(ious, [[1 / 3, 0]])
+
+
+def test_gmc_estimates_camera_motion():
+    frames = textured_frames([(0, 0), (6, -4)])
+    gmc = GMC(method='sparseOptFlow')
+    gmc.apply(frames[0])
+    warp = gmc.apply(frames[1])
+    np.testing.assert_allclose(warp[:, 2], [6, -4], atol=1.0)
+    np.testing.assert_allclose(warp[:, :2], np.eye(2), atol=0.02)
+
+
+def test_gmc_rejects_implausible_estimates():
+    np.testing.assert_allclose(GMC._sanitize(np.array([[0.0, 0, 248], [0, 0, 408]]), (480, 640, 3)), np.eye(2, 3))
+    np.testing.assert_allclose(GMC._sanitize(np.array([[1.0, 0, 400], [0, 1, 0]]), (480, 640, 3)), np.eye(2, 3))
+    h = np.array([[1.01, 0, 12], [0, 1.01, -3]])
+    np.testing.assert_allclose(GMC._sanitize(h, (480, 640, 3)), h)
+
+
+def test_botsort_keeps_id_of_moving_object():
+    bs = BoTSORT(track_high_thresh=0.5, new_track_thresh=0.5, cmc_method='none', fuse_score=False)
+    frame = np.zeros((240, 320, 3), np.uint8)
+    ids = []
+    for i in range(10):
+        if i == 5:
+            out = bs.update(np.zeros((0, 5)), frame)  # missed frame
+            continue
+        out = bs.update(np.array([det(10 + 6 * i, 50)], dtype=float), frame)
+        ids.append([t.track_id for t in out if t.is_activated])
+    assert all(i == [1] for i in ids[1:])
+
+
+def test_warp_box():
+    m = np.array([[2.0, 0, 10], [0, 2.0, 5], [0, 0, 1]])
+    np.testing.assert_allclose(warp_box(np.array([0, 0, 10, 10]), m), [10, 5, 30, 25])
+
+
+# deface face tracker on top of BoT-SORT
+
+def test_confident_detections_are_always_used():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
+    out = run(tracker, [[det(0, 0)], [det(200, 100, score=0.6)], []])
+    assert len(out[0]) == 1 and len(out[1]) == 1
+
+
+def test_gap_is_interpolated():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
+    out = run(tracker, [[det(0, 0)], [det(6, 0)], [], [det(18, 0)], [det(24, 0)]])
+    assert len(out[2]) == 1
+    np.testing.assert_allclose(out[2][0][:4], [12, 0, 52, 40], atol=1e-3)
+
+
+def test_gap_is_interpolated_with_camera_motion():
+    # Static face, but the camera shakes: the face moves with the image content
+    shifts = [(0, 0), (8, 0), (-6, 4), (10, -6), (2, 2)]
+    frames = textured_frames(shifts)
+    dets = [[det(100 + dx, 80 + dy)] for dx, dy in shifts]
+    dets[2] = []  # detector misses the face in frame 2
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3)
+    out = run(tracker, dets, frames)
+    assert len(out[2]) == 1
+    # Without camera motion compensation the box would be interpolated to x ~ 109
+    np.testing.assert_allclose(out[2][0][:4], [94, 84, 134, 124], atol=1.5)
+
+
+def test_lost_face_is_held_for_a_few_frames():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=10, cmc_method='none')
+    out = run(tracker, [[det(0, 0)], [det(0, 0)], [det(0, 0)]] + [[]] * 6)
+    # Detected in 3 frames, so held for 3 frames
+    assert [len(out[i]) for i in range(9)] == [1] * 6 + [0] * 3
+
+
+def test_single_detection_is_not_extended():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
+    out = run(tracker, [[], [det(0, 0)], [], []])
+    assert [len(out[i]) for i in range(4)] == [0, 1, 0, 0]
+
+
+def test_flickering_false_positive_is_not_extended():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none')
+    frames = [[det(0, 0, score=0.6)], [det(0, 0, score=0.6)]] + [[det(0, 0, score=0.3)]] * 6
+    out = run(tracker, frames)
+    assert [len(out[i]) for i in range(8)] == [1, 1, 0, 0, 0, 0, 0, 0]
+
+
+def test_weak_detections_continue_reliable_track():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=0, cmc_method='none')
+    out = run(tracker, [
+        [det(0, 0)], [det(0, 0)], [det(0, 0)],
+        [det(1, 0, score=0.3), det(200, 150, score=0.3)],
+        [det(0, 0)],
+    ])
+    assert len(out[3]) == 1
+    np.testing.assert_allclose(out[3][0][:4], [1, 0, 41, 40])
+    assert tracker.low_threshold == pytest.approx(0.25)
+
+
+def test_backward_tracking_links_weak_detections():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none')
+    out = run(tracker, [
+        [det(0, 0, score=0.3), det(200, 150, score=0.3)],
+        [det(2, 0, score=0.3)],
+        [det(4, 0)],
+        [det(6, 0)],
+        [det(8, 0)],
+    ])
+    assert len(out[0]) == 1
+    np.testing.assert_allclose(out[0][0][:4], [0, 0, 40, 40])
+    np.testing.assert_allclose(out[1][0][:4], [2, 0, 42, 40])
+
+
+def test_backward_hold_at_video_start():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=10, cmc_method='none')
+    out = run(tracker, [[], [], [], [det(0, 0)], [det(0, 0)], [det(0, 0)], [det(0, 0)]])
+    assert all(len(out[i]) == 1 for i in range(7))
+
+
+def test_two_crossing_faces_keep_their_tracks():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
+    frames = []
+    for i in range(12):
+        frames.append([det(20 + 10 * i, 50), det(140 - 10 * i, 50)])
+    run(tracker, frames)
+    assert tracker.bot.frame_id == 12
+    # The face that started on the left (track 1) has moved to the right, and the
+    # other way around: no identity switch when the boxes overlap at frame 6
+    positions = {t.track_id: t.det_tlbr[0] for t in tracker.bot.tracked_stracks}
+    assert positions == {1: pytest.approx(130), 2: pytest.approx(30)}

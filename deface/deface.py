@@ -18,6 +18,7 @@ import cv2
 from deface import __version__
 from deface.centerface import CenterFace
 from deface.tracking import FaceTracker
+from deface.tracking_botsort import BotSortFaceTracker
 
 
 def scale_bb(x1, y1, x2, y2, mask_scale=1.0):
@@ -123,7 +124,9 @@ def video_detect(
         disable_progress_output = False,
         tracking: bool = True,
         tracking_frames: int = 3,
-        tracking_iou: float = 0.3,
+        tracking_iou: float = None,
+        tracker_type: str = 'botsort',
+        tracking_cmc: str = 'sparseOptFlow',
 ):
     try:
         if 'fps' in ffmpeg_config:
@@ -181,8 +184,18 @@ def video_detect(
                 return False
         return True
 
-    if tracking:
-        tracker = FaceTracker(threshold=threshold, max_gap=tracking_frames, iou_threshold=tracking_iou)
+    if tracking and tracker_type == 'botsort':
+        tracker = BotSortFaceTracker(
+            threshold=threshold, max_gap=tracking_frames, iou_threshold=tracking_iou,
+            cmc_method=tracking_cmc, frame_rate=meta.get('fps', 30)
+        )
+        detect_threshold = tracker.low_threshold
+        frame_buffer = deque()  # Frames waiting for the tracker to finalize their detections
+    elif tracking:
+        tracker = FaceTracker(
+            threshold=threshold, max_gap=tracking_frames,
+            iou_threshold=0.3 if tracking_iou is None else tracking_iou
+        )
         detect_threshold = tracker.low_threshold
         frame_buffer = deque()  # Frames waiting for the tracker to finalize their detections
     else:
@@ -198,7 +211,7 @@ def video_detect(
             keep_going = emit(frame, dets)
         else:
             frame_buffer.append(frame)
-            for _, final_dets in tracker.update(dets):
+            for _, final_dets in tracker.update(dets, frame):
                 keep_going = emit(frame_buffer.popleft(), final_dets)
                 if not keep_going:
                     break
@@ -361,11 +374,17 @@ def parse_cli_args():
         '--tracking', default='on', choices=['on', 'off'],
         help='Track faces over video frames, so that faces that are briefly missed by the detector are still anonymized. Default: "on".')
     parser.add_argument(
+        '--tracker', default='botsort', choices=['botsort', 'simple'],
+        help='Face tracking algorithm. "botsort" uses BoT-SORT (Kalman filter motion model, camera motion compensation and optimal two-stage matching), "simple" uses a lightweight tracker based on box overlap only. Default: "botsort".')
+    parser.add_argument(
+        '--tracking-cmc', default='sparseOptFlow', choices=['sparseOptFlow', 'orb', 'sift', 'ecc', 'none'],
+        help='Camera motion compensation method of the "botsort" tracker. "sparseOptFlow" is fast and robust, "orb" and "sift" match image features, "ecc" is the most precise but very slow, "none" disables it (for static cameras). Default: "sparseOptFlow".')
+    parser.add_argument(
         '--tracking-frames', default=3, type=int, metavar='N',
         help='Maximum number of consecutive frames in which a tracked face may be missed and still be anonymized (by interpolating between detections, or by holding the last known position). Output is delayed by N frames. Default: 3.')
     parser.add_argument(
-        '--tracking-iou', default=0.3, type=float, metavar='IOU',
-        help='Minimum overlap (intersection over union) between a detection and a tracked face to consider them the same face. Lower values allow faster motion but increase the risk of confusing faces. Default: 0.3.')
+        '--tracking-iou', default=None, type=float, metavar='IOU',
+        help='Minimum overlap (intersection over union) between a detection and the predicted position of a tracked face to consider them the same face. Lower values allow faster motion but increase the risk of confusing faces. Default: 0.2 for "botsort", 0.3 for "simple".')
     parser.add_argument('--help', '-h', action='help', help='Show this help message and exit.')
 
     args = parser.parse_args()
@@ -419,6 +438,8 @@ def main():
     tracking = args.tracking == 'on'
     tracking_frames = args.tracking_frames
     tracking_iou = args.tracking_iou
+    tracker_type = args.tracker
+    tracking_cmc = args.tracking_cmc
 
     if in_shape is not None:
         w, h = in_shape.split('x')
@@ -469,6 +490,8 @@ def main():
                 tracking=tracking,
                 tracking_frames=tracking_frames,
                 tracking_iou=tracking_iou,
+                tracker_type=tracker_type,
+                tracking_cmc=tracking_cmc,
             )
         elif filetype == 'image':
             image_detect(

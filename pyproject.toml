@@ -22,6 +22,7 @@ dependencies = [
     "numpy",
     "tqdm",
     "scikit-image",
+    "scipy",
     "opencv-python",
 ]
 
@@ -34,10 +35,11 @@ openvino = ["onnx", "onnxruntime-openvino"]
 deface = "deface.deface:main"
 
 [tool.setuptools]
-packages = ["deface"]
+packages = ["deface", "deface.botsort"]
 
 [tool.setuptools.package-data]
 deface = ["centerface.onnx"]
+"deface.botsort" = ["LICENSE"]
 
 [tool.setuptools_scm]
 write_to = "deface/_version.py"
