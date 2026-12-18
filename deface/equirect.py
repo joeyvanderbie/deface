@@ -171,6 +171,10 @@ class EquirectGeometry:
     def normalize(self, box: np.ndarray) -> np.ndarray:
         return normalize_box(box, self.width)
 
+    def align(self, box: np.ndarray, ref: np.ndarray) -> np.ndarray:
+        """The copy of ``box`` (shifted by the frame width) closest to ``ref``."""
+        return nearest_copy(np.asarray(box[:4], dtype=np.float64), ref[:4], self.width)
+
 
 class PerspectiveView:
     """An undistorted perspective (gnomonic) view of the sphere."""

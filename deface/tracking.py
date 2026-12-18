@@ -101,9 +101,12 @@ class Track:
         self.last_seen = frame_idx
         self.last_confident = frame_idx
         self.hits = 0  # number of confident detections (score >= threshold)
+        self.detections = 0  # number of detections (any score), not reduced by pruning
         self.add(frame_idx, box, score)
 
     def add(self, frame_idx: int, box: np.ndarray, score: float):
+        if frame_idx not in self.observations:
+            self.detections += 1
         self.observations[frame_idx] = (box, score)
         self.first_seen = min(self.first_seen, frame_idx)
         self.last_seen = max(self.last_seen, frame_idx)
@@ -233,6 +236,9 @@ class FaceTracker:
             ``threshold`` are only used to continue existing tracks.
         hold_frames: Maximum number of frames a face is still masked after (or
             before) it was last (or first) detected. Defaults to ``max_gap``.
+        min_detections: Faces detected in fewer frames than this (counting the
+            look-ahead buffer) are dropped as false positives
+            (``--tracking-min-detections``). 1 keeps every detection.
     """
 
     def __init__(
@@ -243,9 +249,11 @@ class FaceTracker:
             max_center_distance: float = 0.5,
             low_threshold_factor: float = 0.5,
             hold_frames: Optional[int] = None,
+            min_detections: int = 2,
     ):
         if max_gap < 0:
             raise ValueError('max_gap must be >= 0')
+        self.min_detections = max(1, min_detections)
         self.threshold = threshold
         self.low_threshold = threshold * low_threshold_factor
         self.max_gap = max_gap
@@ -350,6 +358,8 @@ class FaceTracker:
     def _finalize(self, frame_idx: int) -> np.ndarray:
         observed, filled = [], []
         for track in self.tracks:
+            if track.detections < self.min_detections:
+                continue  # detected in a single frame only: probably a false positive
             res = track.box_at(frame_idx, self.max_gap, self.hold_limit)
             if res is not None:
                 box, score = res

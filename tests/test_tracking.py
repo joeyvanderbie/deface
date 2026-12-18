@@ -62,11 +62,24 @@ def test_hold_is_limited_by_number_of_detections():
     assert [len(out[i]) for i in range(9)] == [1] * 6 + [0] * 3
 
 
-def test_single_detection_is_not_held():
-    # A face detected only once may be a false positive: it is masked in that frame only
+def test_single_detection_is_dropped():
+    # A face detected in a single frame only is most likely a false positive
     tracker = FaceTracker(threshold=0.2, max_gap=3)
     out = run(tracker, [[], [det(0, 0)], [], []])
+    assert [len(out[i]) for i in range(4)] == [0, 0, 0, 0]
+
+
+def test_single_detection_is_kept_with_min_detections_1():
+    # ... unless min_detections=1: then it is masked in that frame only
+    tracker = FaceTracker(threshold=0.2, max_gap=3, min_detections=1)
+    out = run(tracker, [[], [det(0, 0)], [], []])
     assert [len(out[i]) for i in range(4)] == [0, 1, 0, 0]
+
+
+def test_two_detections_are_kept():
+    tracker = FaceTracker(threshold=0.2, max_gap=3)
+    out = run(tracker, [[det(0, 0)], [det(0, 0, score=0.15)], [], []])
+    assert len(out[0]) == 1
 
 
 def test_distant_detection_is_not_matched():
@@ -110,7 +123,7 @@ def test_low_confidence_detection_does_not_start_track():
 
 
 def test_max_gap_zero_matches_plain_detection():
-    tracker = FaceTracker(threshold=0.2, max_gap=0)
+    tracker = FaceTracker(threshold=0.2, max_gap=0, min_detections=1)
     out = run(tracker, [[det(0, 0)], [], [det(0, 0)]])
     assert [len(out[i]) for i in range(3)] == [1, 0, 1]
 
@@ -124,7 +137,8 @@ def test_old_tracks_are_cleaned_up():
 
 
 def test_held_box_overlapping_a_detection_is_dropped():
-    tracker = FaceTracker(threshold=0.2, max_gap=3, iou_threshold=0.9, max_center_distance=0.1)
+    tracker = FaceTracker(threshold=0.2, max_gap=3, iou_threshold=0.9, max_center_distance=0.1,
+                          min_detections=1)
     # The face moves just too far for the gate, so a second track starts on it. The held
     # box of the first track overlaps the new detection and must not be drawn twice.
     out = run(tracker, [[det(0, 0)], [det(8, 0)]])

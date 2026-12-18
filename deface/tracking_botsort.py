@@ -9,7 +9,8 @@ the face tracking:
   camera pans and shakes, and detections are assigned to tracks with optimal
   (Hungarian) matching in two steps: confident detections first, then weak
   detections for the remaining tracks. Faces that are lost are kept and found
-  again with the same id (for at least ``max_gap`` frames).
+  again with the same id (for at least ``max_gap`` frames). New tracks that
+  BoT-SORT dropped after a single frame are re-linked (see ``RELINK_IOU``).
 - **Look-ahead buffer.** Frames are released with a delay of ``max_gap``
   frames, so that gaps can be filled once a face is found again.
 - **Gap filling with camera motion.** If a face is missed for up to
@@ -21,15 +22,20 @@ the face tracking:
   ``hold_frames`` frames (``--tracking-hold``).
 - **Backward tracking.** When a new face is found, weak detections in the
   buffered earlier frames are linked to it backward (following the camera
-  motion), and its first box is held backward, so that faces at the start of a
-  video or entering the picture are masked from the first frames on.
+  motion), and its first box is held backward, so that faces entering the
+  picture are masked from the first frames on. Faces found within the first
+  ``2 * hold_frames`` frames of the video are held back to its first frame.
+- **Smoothing.** Detected boxes are averaged over a few frames before and
+  after (moved with the camera motion), so that masks change shape gradually.
 - **Safety margin.** Estimated boxes (interpolated, predicted or held) are
   enlarged with the distance to the nearest detection of the face.
+- **False positive filter.** Faces detected in fewer than ``min_detections``
+  frames are not masked at all.
 - **Reliability check.** Weak detections and estimated boxes are only used for
   faces that are confidently detected in a good part of the frames (see
   ``MIN_HITS`` and ``MIN_HIT_RATIO``), so flickering false positives are not
   extended.
-- **Detections above the threshold are always used**, as without tracking.
+- **Detections above the threshold** are used for all other faces.
 - **360 degree video.** With ``projection='equirect'``, camera motion is
   estimated as a 3D rotation and all box operations take the wrap-around at
   the left and right edge into account (see ``deface.equirect``).
@@ -58,6 +64,22 @@ MIN_HIT_RATIO = 0.25
 # Minimum IoU for linking a weak detection backward to a new track (the IoU
 # threshold BoT-SORT uses for weak detections in its second association step)
 BACKWARD_IOU = 0.5
+
+# Re-linking: BoT-SORT drops a new track that is not detected again in the
+# next frame, so faces that are only detected every few frames would never form
+# tracks (and their gaps would not be filled). A new BoT-SORT track therefore
+# continues an earlier face whose track BoT-SORT dropped up to max_gap frames
+# before, if its first box overlaps the face's last box (moved with the camera)
+# by at least RELINK_IOU and the box centers are closer than RELINK_DISTANCE
+# face sizes. (Faces whose BoT-SORT track is still kept as lost are left to
+# BoT-SORT, whose motion model finds them again more reliably.)
+RELINK_IOU = 0.3
+RELINK_DISTANCE = 0.5
+
+# Smoothing keeps at least this part of the detected box covered on each side
+# (the smoothed box is grown where needed), so that smoothing does not uncover
+# a face.
+SMOOTH_MAX_UNCOVERED = 0.05
 
 
 def _to3x3(warp: np.ndarray) -> np.ndarray:
@@ -96,19 +118,27 @@ class FlatGeometry:
     def normalize(self, box):
         return np.asarray(box[:4], dtype=np.float64)
 
+    def align(self, box, ref):
+        return np.asarray(box[:4], dtype=np.float64)
+
 
 class _FaceRecord:
     """Observations of one BoT-SORT track, by frame index."""
 
-    def __init__(self, frame_idx: int, threshold: float):
+    def __init__(self, frame_idx: int, threshold: float, track_id: int):
         self.threshold = threshold
+        self.track_id = track_id  # current BoT-SORT track of this face
         self.dets: Dict[int, Tuple[np.ndarray, float]] = {}  # matched detections
         self.preds: Dict[int, np.ndarray] = {}  # Kalman predictions while lost
+        self.smooth_cache: Dict[int, np.ndarray] = {}  # smoothed boxes of final frames
         self.first_seen = frame_idx
         self.last_seen = frame_idx
         self.hits = 0
+        self.detections = 0  # number of frames with a detection (not reduced by pruning)
 
     def add(self, frame_idx: int, box: np.ndarray, score: float):
+        if frame_idx not in self.dets:
+            self.detections += 1
         self.dets[frame_idx] = (np.asarray(box, dtype=float), float(score))
         self.first_seen = min(self.first_seen, frame_idx)
         self.last_seen = max(self.last_seen, frame_idx)
@@ -125,6 +155,8 @@ class _FaceRecord:
             del self.dets[f]
         for f in [f for f in self.preds if f < min_frame]:
             del self.preds[f]
+        for f in [f for f in self.smooth_cache if f < min_frame]:
+            del self.smooth_cache[f]
 
 
 class BotSortFaceTracker:
@@ -159,6 +191,12 @@ class BotSortFaceTracker:
             face is masked before it is first detected.
         projection: 'flat' or 'equirect' (360 degree video).
         frame_size: (width, height) of the frames, required for 'equirect'.
+        min_detections: Faces detected in fewer frames than this (counting the
+            look-ahead buffer) are dropped as false positives
+            (``--tracking-min-detections``). 1 keeps every confident detection.
+        smooth_frames: Detected boxes are smoothed over this many frames before
+            and after (``--tracking-smooth``), after moving them with the camera
+            motion, so that the mask shape changes gradually. 0 disables it.
     """
 
     def __init__(
@@ -172,9 +210,13 @@ class BotSortFaceTracker:
             hold_seconds: float = 0.5,
             projection: str = 'flat',
             frame_size: Optional[Tuple[int, int]] = None,
+            min_detections: int = 2,
+            smooth_frames: int = 3,
     ):
         if max_gap < 0:
             raise ValueError('max_gap must be >= 0')
+        self.min_detections = max(1, min_detections)
+        self.smooth_frames = max(0, smooth_frames)
         if iou_threshold is None:
             iou_threshold = 0.2
         frame_rate = frame_rate or 30
@@ -211,10 +253,10 @@ class BotSortFaceTracker:
             gmc=gmc,
             wrap_width=wrap_width,
         )
-        self.records: Dict[int, _FaceRecord] = {}
+        self.records: Dict[int, _FaceRecord] = {}  # BoT-SORT track id -> face
         self._frame_idx = -1
         self._pending = deque()
-        self._confident: Dict[int, np.ndarray] = {}  # frame -> detections above threshold
+        self._orphans: Dict[int, np.ndarray] = {}  # frame -> confident detections no track used
         self._unused: Dict[int, np.ndarray] = {}  # frame -> weak detections no track used
         self._warps: Dict[int, np.ndarray] = {}  # frame f -> 3x3 camera motion from frame f-1 to f
 
@@ -245,7 +287,6 @@ class BotSortFaceTracker:
         """
         t = self._frame_idx = self._frame_idx + 1
         dets = np.asarray(dets, dtype=np.float64).reshape(-1, 5)
-        self._confident[t] = dets[dets[:, 4] > self.threshold]
 
         self.bot.update(dets, frame)
         self._warps[t] = _to3x3(self.bot.last_warp) if t > 0 else np.eye(3)
@@ -257,8 +298,11 @@ class BotSortFaceTracker:
                 continue  # not updated in this frame
             rec = self.records.get(track.track_id)
             if rec is None:
-                rec = self.records[track.track_id] = _FaceRecord(t, self.threshold)
-                new_records.append(rec)
+                rec = self._relink(track, t)
+                if rec is None:
+                    rec = _FaceRecord(t, self.threshold, track.track_id)
+                    new_records.append(rec)
+                self.records[track.track_id] = rec
             rec.add(t, track.det_tlbr, track.score)
             used_boxes.append(track.det_tlbr)
         for track in self.bot.lost_stracks:
@@ -267,9 +311,9 @@ class BotSortFaceTracker:
                 # Kalman prediction including camera motion
                 rec.preds[t] = self.geometry.normalize(track.tlbr)
 
-        weak = dets[dets[:, 4] <= self.threshold]
-        unused = [d for d in weak if not any(np.allclose(d[:4], u) for u in used_boxes)]
-        self._unused[t] = np.array(unused).reshape(-1, 5)
+        unused = [d for d in dets if not any(np.allclose(d[:4], u) for u in used_boxes)]
+        self._unused[t] = np.array([d for d in unused if d[4] <= self.threshold]).reshape(-1, 5)
+        self._orphans[t] = np.array([d for d in unused if d[4] > self.threshold]).reshape(-1, 5)
 
         for rec in new_records:
             self._extend_backward(rec)
@@ -281,6 +325,31 @@ class BotSortFaceTracker:
             released.append((f, self._finalize(f)))
         self._cleanup()
         return released
+
+    def _relink(self, track, t: int) -> Optional[_FaceRecord]:
+        """Find the earlier face a new BoT-SORT track continues, if any (see ``RELINK_IOU``)."""
+        box = np.asarray(track.det_tlbr, dtype=np.float64)
+        alive = {tr.track_id for tr in self.bot.tracked_stracks + self.bot.lost_stracks}
+        best, best_dist = None, None
+        for rec in list(self.records.values()):
+            gap = t - rec.last_seen - 1
+            if rec.last_seen >= t or gap > self.max_gap or rec.track_id in alive:
+                continue
+            expected = self.geometry.align(self._move(rec.dets[rec.last_seen][0], rec.last_seen, t), box)
+            iou = box_iou(expected, box)
+            size = max(expected[2] - expected[0], expected[3] - expected[1], box[2] - box[0], box[3] - box[1])
+            ce = (expected[:2] + expected[2:]) / 2
+            cb = (box[:2] + box[2:]) / 2
+            dist = np.linalg.norm(ce - cb) / max(size, 1e-6)
+            if iou < RELINK_IOU or dist > RELINK_DISTANCE:
+                continue
+            if best is None or dist < best_dist:
+                best, best_dist = rec, dist
+        if best is None:
+            return None
+        self.records.pop(best.track_id, None)
+        best.track_id = track.track_id
+        return best
 
     def _extend_backward(self, rec: _FaceRecord):
         """Backward tracking: link unused weak detections in buffered frames to a new face."""
@@ -299,52 +368,96 @@ class BotSortFaceTracker:
                 rec.add(f, unused[best, :4], unused[best, 4])
                 self._unused[f] = np.delete(unused, best, axis=0)
 
-    def _box_at(self, rec: _FaceRecord, f: int) -> Optional[Tuple[np.ndarray, float]]:
-        """Additional box (beyond the confident detections) of a face in frame ``f``, if any."""
+    def _smoothed(self, rec: _FaceRecord, f: int) -> np.ndarray:
+        """The detected box of a face in frame ``f``, smoothed over neighbouring frames.
+
+        Gaussian weighted average of the face's detected boxes within
+        ``smooth_frames`` frames before and after, each moved to frame ``f`` with
+        the camera motion. The result still covers the detected box up to
+        ``SMOOTH_MAX_UNCOVERED`` of its size on each side.
+        """
+        raw = np.asarray(rec.dets[f][0][:4], dtype=np.float64)
+        k = self.smooth_frames
+        if k == 0:
+            return raw
+        sigma = max(k / 2, 0.5)
+        total, weights = raw.copy(), 1.0
+        for d in range(1, k + 1):
+            # Use frames before and after in pairs, so that steady motion or size
+            # changes do not shift the average (e.g. at the start or end of a track)
+            if f - d not in rec.dets or f + d not in rec.dets:
+                continue
+            w = math.exp(-0.5 * (d / sigma) ** 2)
+            for g in (f - d, f + d):
+                total += w * self.geometry.align(self._move(rec.dets[g][0], g, f), raw)
+            weights += 2 * w
+        smooth = total / weights
+        margin = SMOOTH_MAX_UNCOVERED * np.array([raw[2] - raw[0], raw[3] - raw[1]] * 2)
+        inner = raw + margin * np.array([1, 1, -1, -1])
+        return np.concatenate([np.minimum(smooth[:2], inner[:2]), np.maximum(smooth[2:], inner[2:])])
+
+    def _det_box(self, rec: _FaceRecord, f: int) -> np.ndarray:
+        box = rec.smooth_cache.get(f)
+        if box is None:
+            box = self._smoothed(rec, f)
+            if f + self.smooth_frames <= self._frame_idx:
+                rec.smooth_cache[f] = box  # all frames it depends on are known
+        return box
+
+    def _box_at(self, rec: _FaceRecord, f: int) -> Optional[Tuple[np.ndarray, float, bool]]:
+        """Box of a face in frame ``f``, if any: (box, score, detected in this frame)."""
+        if rec.detections < self.min_detections:
+            return None  # detected in too few frames: probably a false positive
         if f in rec.dets:
-            box, score = rec.dets[f]
-            if score > self.threshold:
-                return None  # already among the confident detections
-            return (box, score) if rec.reliable else None
+            score = rec.dets[f][1]
+            if score > self.threshold or rec.reliable:
+                return self._det_box(rec, f), score, True
+            return None
         if not rec.reliable:
             return None
         hold = min(rec.hits, self.hold_frames)
         if f < rec.first_seen:
-            # Hold the first box backward, following the camera motion
-            if rec.first_seen - f <= hold:
-                box, score = rec.dets[rec.first_seen]
-                return expand_box(self._move(box, rec.first_seen, f), rec.first_seen - f), score
+            # Hold the first box backward, following the camera motion. Faces found
+            # within the first 2 * hold_frames frames of the video are masked from
+            # its first frame on (they were most likely there, but not detected).
+            if rec.first_seen - f <= hold or rec.first_seen <= 2 * self.hold_frames:
+                box, score = self._det_box(rec, rec.first_seen), rec.dets[rec.first_seen][1]
+                return expand_box(self._move(box, rec.first_seen, f), rec.first_seen - f), score, False
             return None
         before = [g for g in rec.dets if g < f]
         if not before:
             return None
         prev_f = max(before)
-        pbox, pscore = rec.dets[prev_f]
+        pbox, pscore = self._det_box(rec, prev_f), rec.dets[prev_f][1]
         after = [g for g in rec.dets if g > f]
         if after:
             next_f = min(after)
             if next_f - prev_f - 1 <= self.max_gap:
                 # Interpolate between both detections, after moving them to frame f
-                nbox, nscore = rec.dets[next_f]
+                nbox, nscore = self._det_box(rec, next_f), rec.dets[next_f][1]
                 a, b = self._move(pbox, prev_f, f), self._move(nbox, next_f, f)
                 box = self.geometry.lerp(a, b, (f - prev_f) / (next_f - prev_f))
-                return expand_box(box, min(f - prev_f, next_f - f)), min(pscore, nscore)
+                return expand_box(box, min(f - prev_f, next_f - f)), min(pscore, nscore), False
         if f - prev_f <= hold:
             # Face lost: follow the Kalman prediction (or the last box, moved with the camera)
             box = rec.preds.get(f)
             if box is None:
                 box = self._move(pbox, prev_f, f)
-            return expand_box(box, f - prev_f), pscore
+            return expand_box(box, f - prev_f), pscore, False
         return None
 
     def _finalize(self, f: int) -> np.ndarray:
-        out = [list(d) for d in self._confident.pop(f)]
+        orphans = self._orphans.pop(f, np.zeros((0, 5)))
+        out = [list(d) for d in orphans] if self.min_detections <= 1 else []
         candidates = []
-        for rec in self.records.values():
+        for rec in list(self.records.values()):
             res = self._box_at(rec, f)
             if res is not None:
-                box = self.geometry.normalize(res[0])
-                candidates.append([*box, res[1]])
+                box = [*self.geometry.normalize(res[0]), res[1]]
+                if res[2] and res[1] > self.threshold:
+                    out.append(box)  # confident detection
+                else:
+                    candidates.append(box)
         for cand in sorted(candidates, key=lambda d: d[4], reverse=True):
             if all(self.geometry.iou(np.asarray(cand[:4]), np.asarray(k[:4])) <= DUPLICATE_IOU for k in out):
                 out.append(cand)
@@ -352,12 +465,12 @@ class BotSortFaceTracker:
 
     def _cleanup(self):
         oldest_needed = self._pending[0] if self._pending else self._frame_idx + 1
-        min_frame = oldest_needed - max(self.max_gap + 1, self.hold_frames)
+        min_frame = oldest_needed - max(self.max_gap + 1, self.hold_frames, self.smooth_frames)
         for tid in [tid for tid, rec in self.records.items() if rec.last_seen < min_frame]:
             del self.records[tid]
-        for rec in self.records.values():
+        for rec in list(self.records.values()):
             rec.prune(min_frame)
-        for d in (self._unused, self._warps):
+        for d in (self._unused, self._warps, self._orphans):
             for f in [f for f in d if f < min_frame]:
                 del d[f]
 
@@ -370,4 +483,5 @@ class BotSortFaceTracker:
         self.records = {}
         self._unused = {}
         self._warps = {}
+        self._orphans = {}
         return released

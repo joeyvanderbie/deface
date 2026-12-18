@@ -162,6 +162,8 @@ def video_detect(
         tracker_type: str = 'botsort',
         tracking_cmc: str = 'sparseOptFlow',
         tracking_hold: float = 0.5,
+        tracking_min_detections: int = 2,
+        tracking_smooth: int = 3,
         projection: str = 'auto',
 ):
     try:
@@ -232,6 +234,7 @@ def video_detect(
             threshold=threshold, max_gap=tracking_frames, iou_threshold=tracking_iou,
             cmc_method=tracking_cmc, frame_rate=fps, hold_seconds=tracking_hold,
             projection=projection, frame_size=(width, height),
+            min_detections=tracking_min_detections, smooth_frames=tracking_smooth,
         )
         detect_threshold = tracker.low_threshold
         frame_buffer = deque()  # Frames waiting for the tracker to finalize their detections
@@ -242,6 +245,7 @@ def video_detect(
             threshold=threshold, max_gap=tracking_frames,
             iou_threshold=0.3 if tracking_iou is None else tracking_iou,
             hold_frames=int(round(tracking_hold * (fps or 30))),
+            min_detections=tracking_min_detections,
         )
         detect_threshold = tracker.low_threshold
         frame_buffer = deque()  # Frames waiting for the tracker to finalize their detections
@@ -445,7 +449,13 @@ def parse_cli_args():
         help='Look-ahead buffer of the face tracking: maximum number of consecutive frames in which a tracked face may be missed and still be anonymized by interpolating between its detections, and how far backward tracking reaches. Output is delayed by N frames, and N frames are kept in memory. Default: 60.')
     parser.add_argument(
         '--tracking-hold', default=0.5, type=float, metavar='SECONDS',
-        help='How long a tracked face that is lost (and not found again) is still anonymized, following its predicted motion. Also limits how long a face is anonymized before it is first detected. Default: 0.5.')
+        help='How long a tracked face that is lost (and not found again) is still anonymized, following its predicted motion. Also limits how long a face is anonymized before it is first detected (except for faces found in the first 2 x SECONDS of the video, which are anonymized from the first frame on). Default: 0.5.')
+    parser.add_argument(
+        '--tracking-min-detections', default=2, type=int, metavar='K',
+        help='Faces that are detected in fewer than K frames (counting the look-ahead buffer) are not anonymized: these are mostly false positives. Use 1 to anonymize every detection above the threshold, as without tracking. Default: 2.')
+    parser.add_argument(
+        '--tracking-smooth', default=3, type=int, metavar='FRAMES',
+        help='Smooth the position and size of the masks of tracked faces over FRAMES frames before and after (following the camera motion), so that their shape changes gradually instead of jittering from frame to frame. The mask still covers the detected face. 0 disables smoothing. Only with "--tracker botsort". Default: 3.')
     parser.add_argument(
         '--tracking-iou', default=None, type=float, metavar='IOU',
         help='Minimum overlap (intersection over union) between a detection and the predicted position of a tracked face to consider them the same face. Lower values allow faster motion but increase the risk of confusing faces. Default: 0.2 for "botsort", 0.3 for "simple".')
@@ -462,6 +472,10 @@ def parse_cli_args():
         parser.error('--tracking-frames must be >= 0')
     if args.tracking_hold < 0:
         parser.error('--tracking-hold must be >= 0')
+    if args.tracking_min_detections < 1:
+        parser.error('--tracking-min-detections must be >= 1')
+    if args.tracking_smooth < 0:
+        parser.error('--tracking-smooth must be >= 0')
 
     if args.input == ['cam']:  # Shortcut for webcam demo with live preview
         args.input = ['<video0>']
@@ -507,6 +521,8 @@ def main():
     tracker_type = args.tracker
     tracking_cmc = args.tracking_cmc
     tracking_hold = args.tracking_hold
+    tracking_min_detections = args.tracking_min_detections
+    tracking_smooth = args.tracking_smooth
     projection = args.projection
 
     if in_shape is not None:
@@ -561,6 +577,8 @@ def main():
                 tracker_type=tracker_type,
                 tracking_cmc=tracking_cmc,
                 tracking_hold=tracking_hold,
+                tracking_min_detections=tracking_min_detections,
+                tracking_smooth=tracking_smooth,
                 projection=projection,
             )
         elif filetype == 'image':

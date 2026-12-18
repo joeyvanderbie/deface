@@ -88,10 +88,65 @@ def test_warp_box():
 
 # deface face tracker on top of BoT-SORT
 
-def test_confident_detections_are_always_used():
-    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
+def test_confident_detections_are_used_with_min_detections_1():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none', min_detections=1)
     out = run(tracker, [[det(0, 0)], [det(200, 100, score=0.6)], []])
     assert len(out[0]) == 1 and len(out[1]) == 1
+
+
+def test_faces_detected_in_one_frame_are_dropped():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
+    out = run(tracker, [[det(0, 0)], [det(200, 100, score=0.6)], []])
+    assert len(out[0]) == 0 and len(out[1]) == 0
+
+
+def test_faces_detected_in_two_frames_are_kept():
+    # Also if the second detection is weak, or comes later (look-ahead)
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
+    out = run(tracker, [[det(0, 0)], [det(0, 0, score=0.3)], [], [det(200, 100)], [], [det(200, 100)]])
+    assert len(out[0]) == 1 and len(out[3]) == 1
+
+
+def test_face_detected_every_third_frame_is_tracked():
+    # BoT-SORT drops a new track that is not detected in the next frame; such faces
+    # are re-linked, so the gaps are filled
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none')
+    out = run(tracker, [[det(2 * t, 0)] if t % 3 == 0 else [] for t in range(13)])
+    assert [len(out[t]) for t in range(13)] == [1] * 13
+    assert len(set(map(id, tracker.records.values()))) <= 1
+
+
+def test_face_found_at_video_start_is_masked_from_frame_0():
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=30, cmc_method='none', frame_rate=10,
+                                 hold_seconds=0.5)
+    # hold_frames = 5: faces first found within frame 10 are masked from frame 0 on
+    out = run(tracker, [[] for _ in range(9)] + [[det(0, 0)] for _ in range(10)])
+    assert all(len(out[t]) == 1 for t in range(19))
+    # A face found later is only held backward for hold_frames frames
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=30, cmc_method='none', frame_rate=10,
+                                 hold_seconds=0.5)
+    out = run(tracker, [[] for _ in range(15)] + [[det(0, 0)] for _ in range(10)])
+    assert [len(out[t]) for t in range(25)] == [0] * 10 + [1] * 15
+
+
+def test_smoothing_reduces_box_jitter_but_keeps_face_covered():
+    rng = np.random.default_rng(1)
+    raw = []
+    for t in range(30):
+        s = 40 + rng.uniform(-4, 4)
+        x, y = 100 + 2 * t + rng.uniform(-2, 2), 50 + rng.uniform(-2, 2)
+        raw.append([x, y, x + s, y + s, 0.9])
+    sizes = {}
+    for k in (0, 3):
+        tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none', smooth_frames=k)
+        out = run(tracker, [[d] for d in raw])
+        boxes = np.array([out[t][0][:4] for t in range(30)])
+        sizes[k] = boxes[:, 2] - boxes[:, 0]
+        for b, r in zip(boxes, raw):
+            w = r[2] - r[0]
+            assert b[0] <= r[0] + 0.05 * w + 1e-3 and b[2] >= r[2] - 0.05 * w - 1e-3
+    np.testing.assert_allclose(sizes[0], [r[2] - r[0] for r in raw], atol=1e-3)
+    assert np.abs(np.diff(sizes[3])).mean() < 0.6 * np.abs(np.diff(sizes[0])).mean()
 
 
 def test_gap_is_interpolated():
@@ -122,7 +177,7 @@ def test_lost_face_is_held_for_a_few_frames():
 
 
 def test_single_detection_is_not_extended():
-    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none')
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=3, cmc_method='none', min_detections=1)
     out = run(tracker, [[], [det(0, 0)], [], []])
     assert [len(out[i]) for i in range(4)] == [0, 1, 0, 0]
 

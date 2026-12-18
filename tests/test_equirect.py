@@ -149,6 +149,9 @@ def test_tracker_follows_face_across_the_seam():
     assert len(out[3]) == 1
     cx = (out[3][0][0] + out[3][0][2]) / 2
     assert min(cx, W - cx) == pytest.approx(0, abs=1)
+    # Smoothing averages boxes across the seam correctly (not over the whole frame width)
+    for f in range(len(xs)):
+        assert len(out[f]) == 1 and out[f][0][2] - out[f][0][0] < 40
 
 
 def test_anonymize_frame_handles_boxes_outside_and_across_the_edge():
