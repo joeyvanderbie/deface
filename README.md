@@ -287,6 +287,20 @@ Two trackers are available (`--tracker`):
 - **`botsort` (default)** is based on [BoT-SORT](https://github.com/NirAharon/BoT-SORT) (Aharon et al., *BoT-SORT: Robust Associations Multi-Pedestrian Tracking*, 2022), a state-of-the-art multi-object tracker that is also used by the tracking mode of Ultralytics YOLO. Its tracker code is ported into `deface` (MIT license, see [`deface/botsort`](deface/botsort)), without its person re-identification network. It supports 360 degree video (see [360 degree videos and photos](#360-degree-videos-and-photos)).
 - **`simple`** is a lightweight tracker based on box overlap only. It works well for static or smoothly moving cameras, but loses faces when the camera shakes, and it does not support 360 degree video.
 
+#### Recommended settings
+
+On real 360 degree footage from a walking, handheld camera, these settings anonymized all faces during the entire video, at the correct place:
+
+    $ deface myvideo.mov --tracking-smooth 0 --tracking-cmc ecc --tracking-bodies off
+
+- `--tracking-smooth 0` draws every mask exactly at the detected face, without averaging it over neighbouring frames.
+- `--tracking-cmc ecc` uses the most accurate (but slowest, about 0.8 s per 640x480 frame) camera motion estimation for normal videos. For 360 degree videos, every value other than `none` uses the 3D camera rotation estimate (see below), so there it gives the same result as the default.
+- `--tracking-bodies off` (the default) leaves out the experimental body tracking.
+
+The full command used for that footage, with a mosaic filter and larger masks:
+
+    $ deface clip.mov --replacewith mosaic --mask-scale 1.6 --tracking-smooth 0 --tracking-cmc ecc --tracking-bodies off
+
 #### How tracking works
 
 1. **Following faces over frames (BoT-SORT).** Every face gets a *track* with a Kalman filter that estimates its position, size and velocity, and predicts where the face will be in the next frame. Before matching, these predictions are corrected for camera motion: the motion of the whole image between two frames (pans, shakes, zoom) is estimated with sparse optical flow (`--tracking-cmc`); for 360 degree video, it is estimated as a 3D camera rotation. Detections are then assigned to the predicted tracks with optimal (Hungarian) matching on box overlap (`--tracking-iou`), so that two different people are not treated as the same face, even when they cross each other. A face that is lost keeps its track for at least one second and at least `--tracking-frames` frames, and gets it back when it is found again. BoT-SORT drops a new track that is not detected again in the very next frame; such a face is re-linked when it is detected again at the same place (overlap of at least 30%), so that faces that are only detected every few frames are tracked too.
