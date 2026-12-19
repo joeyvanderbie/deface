@@ -9,6 +9,9 @@ downloaded on first use to the cache directory (``DEFACE_CACHE``, or
 
 import hashlib
 import os
+import shutil
+import ssl
+import subprocess
 import urllib.request
 from typing import List, Optional
 
@@ -57,12 +60,50 @@ def model_path(model: str) -> str:
     os.makedirs(cache_dir(), exist_ok=True)
     print(f'Downloading body detection model {fname} ({size} MB) to {cache_dir()} ...')
     tmp = path + '.part'
-    urllib.request.urlretrieve(_RELEASE + fname, tmp)
+    _download(_RELEASE + fname, tmp, path)
     if _sha256(tmp) != sha:
         os.remove(tmp)
         raise RuntimeError(f'Download of {fname} failed (checksum mismatch)')
     os.replace(tmp, path)
     return path
+
+
+def _download(url: str, dest: str, final_path: str):
+    """Download ``url`` to ``dest``.
+
+    Python's own HTTPS certificate check fails on some systems (e.g. Python from
+    python.org on macOS, before running its "Install Certificates" script). Then
+    the certificates of the ``certifi`` package are used if it is installed, or
+    else the system's ``curl``, which uses the system certificates. The file is
+    checked against its SHA-256 hash afterwards in any case.
+    """
+    errors = []
+    contexts = [None]
+    try:
+        import certifi
+        contexts.append(ssl.create_default_context(cafile=certifi.where()))
+    except ImportError:
+        pass
+    for context in contexts:
+        try:
+            with urllib.request.urlopen(url, context=context) as response, open(dest, 'wb') as f:
+                shutil.copyfileobj(response, f)
+            return
+        except Exception as e:  # e.g. certificate verification failed
+            errors.append(e)
+    curl = shutil.which('curl')
+    if curl is not None:
+        if subprocess.run([curl, '-fsSL', '-o', dest, url]).returncode == 0:
+            return
+        errors.append('curl failed')
+    if os.path.exists(dest):
+        os.remove(dest)
+    raise RuntimeError(
+        f'Could not download {url}: {errors[0]}\n'
+        f'Download the file yourself (e.g. in a web browser) and save it as {final_path}, '
+        f'or pass its path with --body-model. (On macOS with Python from python.org, running '
+        f'"Install Certificates.command" in the Python folder under /Applications fixes the '
+        f'certificate error.)')
 
 
 class BodyDetector:
