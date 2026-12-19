@@ -167,3 +167,51 @@ def test_anonymize_frame_handles_boxes_outside_and_across_the_edge():
     anonymize_frame(np.array([[W - 20, 100, W + 20, 140, 0.9]], dtype=np.float32), out, 1.0, 'solid', False, False,
                     None, 20, wrap=True)
     assert (out[120, W - 10:] == 0).all() and (out[120, :10] == 0).all()
+
+
+def test_find_equirect_area_in_letterboxed_frame():
+    from deface.equirect import find_equirect_area
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    frame[60:1020] = (np.random.default_rng(0).random((960, 1920, 3)) * 255).astype(np.uint8)
+    frame[:60] = 8  # compression noise in the black bars
+    assert find_equirect_area(frame) == (60, 1020, 0, 1920)
+    # A letterboxed picture that is not 2:1 is not treated as 360 degree video
+    frame2 = np.zeros((1080, 1920, 3), np.uint8)
+    frame2[140:940] = 128
+    assert find_equirect_area(frame2) is None
+    # Frames without bars, and 2:1 frames, are left as they are
+    assert find_equirect_area(np.full((1080, 1920, 3), 128, np.uint8)) is None
+    assert find_equirect_area(np.full((960, 1920, 3), 128, np.uint8)) is None
+    # Pillarbox
+    frame3 = np.zeros((1080, 2400, 3), np.uint8)
+    frame3[:, 120:2280] = 200
+    assert find_equirect_area(frame3) == (0, 1080, 120, 2280)
+
+
+def test_letterboxed_360_video_is_processed_as_360(tmp_path):
+    import imageio.v2 as iio
+    from deface.centerface import CenterFace
+    from deface.deface import video_detect
+    pic = (np.random.default_rng(1).random((256, 512, 3)) * 255).astype(np.uint8)
+    path = str(tmp_path / 'in.mp4')
+    w = iio.get_writer(path, fps=10, codec='libx264', macro_block_size=1)
+    for i in range(3):
+        f = np.zeros((288, 512, 3), np.uint8)
+        f[16:272] = np.roll(pic, 20 * i, axis=1)
+        w.append_data(f)
+    w.close()
+    seen = []
+
+    class Detector:
+        in_shape = None
+
+        def __call__(self, img, threshold):
+            seen.append(img.shape)
+            return np.zeros((0, 5), np.float32), None
+
+    video_detect(path, str(tmp_path / 'out.mp4'), Detector(), 0.2, False, False, False, 'blur', 1.3, True, False,
+                 {'codec': 'libx264'}, disable_progress_output=True, tracking=False)
+    # The 360 degree detector runs on perspective views of the 512x256 picture (not on the bars)
+    assert seen and all(s[0] == s[1] for s in seen)
+    out = iio.get_reader(str(tmp_path / 'out.mp4')).get_data(0)
+    assert out.shape[:2] == (288, 512) and out[:12].max() < 30  # bars kept

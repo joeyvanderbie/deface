@@ -34,9 +34,41 @@ import numpy as np
 
 
 def is_equirect_shape(shape) -> bool:
-    """Heuristic: equirectangular frames have an aspect ratio of 2:1."""
+    """Heuristic: equirectangular frames have an aspect ratio of 2:1 (within 1%,
+    e.g. for sizes rounded to a multiple of 16)."""
     h, w = shape[:2]
-    return w == 2 * h
+    return h > 0 and abs(w / h - 2) <= 0.02
+
+
+# Black bars: rows / columns at the frame edges whose pixels are all at most this bright
+BAR_MAX_VALUE = 24
+
+
+def find_equirect_area(frame: np.ndarray):
+    """Find a 360 degree picture inside black bars (letterbox or pillarbox).
+
+    Some 360 degree videos are exported as e.g. 1920x1080 with a 1920x960
+    equirectangular picture between black bars. Returns the picture's area
+    ``(y0, y1, x0, x1)`` if the frame has black bars and the picture inside them
+    has the 2:1 shape of an equirectangular picture (while the whole frame does
+    not), otherwise None.
+    """
+    if frame is None or frame.ndim < 2 or is_equirect_shape(frame.shape):
+        return None
+    gray = frame.max(axis=2) if frame.ndim == 3 else frame
+    dark_rows = gray.max(axis=1) <= BAR_MAX_VALUE
+    dark_cols = gray.max(axis=0) <= BAR_MAX_VALUE
+    if dark_rows.all():
+        return None  # completely dark frame
+    y0 = int(np.argmax(~dark_rows))
+    y1 = len(dark_rows) - int(np.argmax(~dark_rows[::-1]))
+    x0 = int(np.argmax(~dark_cols))
+    x1 = len(dark_cols) - int(np.argmax(~dark_cols[::-1]))
+    if (y0, y1, x0, x1) == (0, frame.shape[0], 0, frame.shape[1]):
+        return None
+    if not is_equirect_shape((y1 - y0, x1 - x0)):
+        return None
+    return y0, y1, x0, x1
 
 
 def pix_to_dir(x, y, width: int, height: int) -> np.ndarray:

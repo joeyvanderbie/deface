@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import itertools
 import json
 import mimetypes
 import os
@@ -19,7 +20,7 @@ from deface import __version__
 from deface.centerface import CenterFace
 from deface.tracking import FaceTracker
 from deface.tracking_botsort import BotSortFaceTracker
-from deface.equirect import EquirectDetector, draw_wrapped, is_equirect_shape
+from deface.equirect import EquirectDetector, draw_wrapped, find_equirect_area, is_equirect_shape
 
 
 def scale_bb(x1, y1, x2, y2, mask_scale=1.0):
@@ -209,7 +210,22 @@ def video_detect(
             opath, format='FFMPEG', mode='I', **_ffmpeg_config
         )
 
+    # 360 degree video with black bars around the picture: process only the picture
+    read_iter = iter(read_iter)
+    first_frame = next(read_iter, None)
+    if first_frame is not None:
+        read_iter = itertools.chain([first_frame], read_iter)
+    area = find_equirect_area(first_frame) if projection in ('auto', 'equirect') else None
     width, height = meta['size']
+    if area is not None:
+        y0, y1, x0, x1 = area
+        width, height = x1 - x0, y1 - y0
+        print(f'Found black bars around a {width}x{height} picture; only this picture is processed.')
+
+    def picture(frame):
+        """The part of the frame that is processed (a contiguous copy if there are black bars)."""
+        return frame if area is None else np.ascontiguousarray(frame[y0:y1, x0:x1])
+
     projection = resolve_projection(projection, (height, width))
     if projection == 'equirect':
         print('Treating input as 360 degree video in equirectangular projection.')
@@ -218,11 +234,14 @@ def video_detect(
 
     def emit(frame, dets) -> bool:
         """Anonymize and output a frame. Returns False if the user quit the preview."""
+        pic = picture(frame)
         anonymize_frame(
-            dets, frame, mask_scale=mask_scale,
+            dets, pic, mask_scale=mask_scale,
             replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
             replaceimg=replaceimg, mosaicsize=mosaicsize, wrap=projection == 'equirect'
         )
+        if area is not None:
+            frame[y0:y1, x0:x1] = pic
 
         if opath is not None:
             writer.append_data(frame)
@@ -279,14 +298,15 @@ def video_detect(
     keep_going = True
     for frame in read_iter:
         # Perform network inference, get bb dets but discard landmark predictions
-        dets, _ = detect(frame, threshold=detect_threshold)
-        bodies = detect_bodies(frame, tracker.body_low_threshold) if detect_bodies is not None else None
+        pic = picture(frame)
+        dets, _ = detect(pic, threshold=detect_threshold)
+        bodies = detect_bodies(pic, tracker.body_low_threshold) if detect_bodies is not None else None
 
         if tracker is None:
             keep_going = emit(frame, dets)
         else:
             frame_buffer.append(frame)
-            released = tracker.update(dets, frame) if bodies is None else tracker.update(dets, frame, bodies)
+            released = tracker.update(dets, pic) if bodies is None else tracker.update(dets, pic, bodies)
             for _, final_dets in released:
                 keep_going = emit(frame_buffer.popleft(), final_dets)
                 if not keep_going:
@@ -320,7 +340,14 @@ def image_detect(
         mosaicsize: int = 20,
         projection: str = 'auto',
 ):
-    frame = iio.imread(ipath)
+    full_frame = iio.imread(ipath)
+    area = find_equirect_area(full_frame) if projection in ('auto', 'equirect') else None
+    if area is not None:
+        y0, y1, x0, x1 = area
+        frame = np.ascontiguousarray(full_frame[y0:y1, x0:x1])
+        print(f'Found black bars around a {x1 - x0}x{y1 - y0} picture; only this picture is processed.')
+    else:
+        frame = full_frame
     projection = resolve_projection(projection, frame.shape)
     if projection == 'equirect':
         print('Treating input as 360 degree image in equirectangular projection.')
@@ -338,6 +365,9 @@ def image_detect(
         replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
         replaceimg=replaceimg, mosaicsize=mosaicsize, wrap=projection == 'equirect'
     )
+    if area is not None:
+        full_frame[y0:y1, x0:x1] = frame
+    frame = full_frame
 
     if enable_preview:
         cv2.imshow('Preview of anonymization results (quit by pressing Q or Escape)', frame[:, :, ::-1])  # RGB -> RGB

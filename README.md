@@ -406,7 +406,9 @@ Limitations of this prototype: in dense crowds, a face can be linked to the wron
 
 ### 360 degree videos and photos
 
-`deface` supports 360 degree videos and photos in equirectangular projection (the common format of 360 degree cameras, with an aspect ratio of 2:1). Inputs with an aspect ratio of exactly 2:1 are treated as equirectangular automatically (`--projection auto`); use `--projection equirect` or `--projection flat` to set it explicitly.
+`deface` supports 360 degree videos and photos in equirectangular projection (the common format of 360 degree cameras, with an aspect ratio of 2:1). Inputs with an aspect ratio of 2:1 (within 1%) are treated as equirectangular automatically (`--projection auto`); use `--projection equirect` or `--projection flat` to set it explicitly.
+
+Some 360 degree videos are exported in a standard video size with black bars, e.g. a 1920x960 picture in a 1920x1080 frame. If the first frame has black bars (top and bottom, or left and right) around a 2:1 picture, `deface` processes only that picture as a 360 degree picture, so that faces crossing the left and right edge are handled correctly, and keeps the bars unchanged. (Before, such videos were treated as normal videos: masks were cut off at the edge, and faces lost their track when crossing it.) On a synthetic letterboxed 360 degree video (1920x960 picture in 1920x1080) with faces crossing the edge, this reduced faces left unmasked near the edge from 67% to 16%. Use `--projection flat` to process such a video as a normal video.
 
 Equirectangular frames need special handling:
 
@@ -417,7 +419,7 @@ Equirectangular frames need special handling:
 Example:
 
     $ deface my360video.mp4
-    $ deface my360video.mp4 --projection equirect   # if the aspect ratio is not exactly 2:1
+    $ deface my360video.mp4 --projection equirect   # if the aspect ratio is not 2:1
 
 Results on a synthetic 40-frame 360 degree video (2560x1280, the crowd photo placed three times around the sphere: on the seam, 45 degrees up and 20 degrees down, about 75 faces per frame, with a camera that keeps turning and shakes, and every 5th frame motion-blurred):
 
