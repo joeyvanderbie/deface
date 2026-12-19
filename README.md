@@ -68,8 +68,9 @@ usage: deface.py [--output O] [--thresh T] [--scale WxH] [--preview] [--boxes]
                  [--tracking-cmc {sparseOptFlow,orb,sift,ecc,none}]
                  [--tracking-frames N] [--tracking-hold SECONDS]
                  [--tracking-min-detections K] [--tracking-color DIFF]
-                 [--tracking-color-hold SECONDS] [--tracking-smooth FRAMES]
-                 [--tracking-iou IOU] [--help]
+                 [--tracking-color-hold SECONDS] [--tracking-bodies {on,off}]
+                 [--body-model MODEL] [--tracking-body-hold SECONDS]
+                 [--tracking-smooth FRAMES] [--tracking-iou IOU] [--help]
                  [input ...]
 
 Video anonymization by face detection
@@ -182,6 +183,22 @@ options:
   --tracking-color-hold SECONDS
                         Maximum time the colour check keeps a face that is no
                         longer detected. Default: 2.
+  --tracking-bodies {on,off}
+                        Experimental: also detect and track persons (bodies),
+                        link each face to the body it belongs to, and keep
+                        anonymizing the face at its place on the body when the
+                        face detector loses it (e.g. when the person turns
+                        away). Downloads a person detection model on first use
+                        (see --body-model) and roughly doubles the processing
+                        time. Only with "--tracker botsort". Default: "off".
+  --body-model MODEL    Person detection model for "--tracking-bodies": "nano"
+                        (4 MB, fastest), "tiny" (20 MB) or "s" (36 MB, most
+                        accurate), YOLOX models downloaded on first use, or
+                        the path of a YOLOX ONNX file. Default: "tiny".
+  --tracking-body-hold SECONDS
+                        With "--tracking-bodies": how long (at most) a face is
+                        placed on its body before or after it was detected.
+                        Default: 5.
   --tracking-smooth FRAMES
                         Smooth the position and size of the masks of tracked
                         faces over FRAMES frames before and after (following
@@ -346,6 +363,36 @@ Mode | Pan: missed faces | Pan: false masks | Shaky: missed faces | Shaky: false
 
 Tracking adds roughly 15 ms per frame (at 640x480 pixels) with the default settings, which is small compared with face detection. For results on 360 degree video, see the next section.
 
+#### Body tracking (experimental)
+
+With `--tracking-bodies on`, `deface` also detects persons (bodies) with a [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) person detector and tracks them with a second BoT-SORT tracker (reusing the camera motion estimate of the face tracker). Bodies are large and stay visible when a face is turned away, blurred, partly hidden or too small for the face detector. The body tracking works like this:
+
+1. **Linking faces to bodies.** In every frame, detected faces are matched one-to-one (Hungarian matching) to the bodies whose head area they are in: near the top center of the body box, with a plausible size. A face is linked to a body once it was found in the head area of that body in at least 3 frames, and in at least half of the frames where it was in the head area of any body. A face linked to a body is trusted as a real face sooner (the 25% detection ratio of the reliability check is not needed).
+2. **Following the body.** In a frame where a linked face is not detected (and no colour match was found), its box from the nearest frames where both were detected is moved along with the body: shifted with the top center of the body box, and scaled with the body size (by at most 25%). The result gets a 50% safety margin, as body boxes jitter more than face boxes. This works for up to `--tracking-body-hold` seconds (default: 5) before or after the face was detected, also beyond the look-ahead buffer for faces that are lost, and backward for faces that are first detected later.
+3. **Long gaps.** In a gap between two detections, the face is interpolated near the detections (up to 3 frames away), and placed on its body further away: over long gaps, small errors of the camera motion estimate add up, while the body is found in every frame.
+4. **Finding faces again.** When a face is detected again in the head area of the body it belongs to, it continues its earlier track. A body track that breaks (e.g. when the person is hidden for a few frames) continues its earlier track as well when it starts at the same place, and is predicted for up to 5 frames while lost.
+
+Option | Default | Description
+:--|:--|:--
+`--tracking-bodies {on,off}` | `off` | Enable body tracking (`botsort` only).
+`--body-model MODEL` | `tiny` | Person detection model: `nano` (4 MB), `tiny` (20 MB) or `s` (36 MB), downloaded on first use to `~/.cache/deface` (or the folder in the `DEFACE_CACHE` environment variable), or the path of a YOLOX ONNX file. Larger models find more (and smaller) persons, but are slower.
+`--tracking-body-hold SECONDS` | `5` | How long a face is placed on its body before or after it was detected.
+
+Example:
+
+    $ deface myvideos/vid1.mp4 --tracking-bodies on
+
+Measured on a synthetic 90-frame 360 degree video (5.7K, 75 faces per frame in a dense crowd) in which 30% of the faces were removed from the face detections for 1.5 seconds, as if those persons turned away:
+
+Mode | Missed faces (all) | False masks | Turned-away faces missed
+:--|--:|--:|--:
+default (no bodies) | 13.4% | 361 | 48.0%
+`--tracking-bodies on` | 12.7% | 393 | 43.1%
+
+Without turned-away faces, the results with and without bodies were the same within 0.1%. In this test, only 30% of the turned-away faces could be linked to a body: in a dense crowd, most persons in the back are hidden behind others, so their bodies are not detected. For the faces that were linked to a body, missed faces dropped from 42% to 24%. Body detection took 0.45 s per frame with the `tiny` model (12 perspective views), in addition to 1.3 s for face detection. On flat videos, it takes about 30 ms per frame.
+
+Limitations of this prototype: in dense crowds, a face can be linked to the wrong body, or not at all; faces of persons whose body is not visible (close-ups, crowds) are not helped; and on a test video with a camera pan, 0.7% more faces were missed with bodies than without (32 vs. 38 of 854).
+
 #### Trade-offs and limitations
 
 - **Output delay and memory:** Frames are written `--tracking-frames` frames late, and that many frames are kept in memory: 60 frames of a 1080p video take about 0.4 GB, 60 frames of a 5.7K 360 degree video (5760x2880) about 3 GB. `deface` prints a note when the buffer needs more than 2 GB; use a smaller `--tracking-frames` value if you run out of memory. In the live camera preview (`deface cam`), the delay is noticeable (2 seconds at 30 fps with the default setting).
@@ -355,7 +402,7 @@ Tracking adds roughly 15 ms per frame (at 640x480 pixels) with the default setti
 - **Unreliable faces are not filled in:** A face that is confidently detected in fewer than 25% (`botsort`) or 50% (`simple`) of the frames (e.g. very small or mostly hidden faces) is treated like a possible false positive: its confident detections are masked (if it passes `--tracking-min-detections`), but gaps between them are not filled. Lowering `--thresh` can help in that case.
 - **Colour check on plain backgrounds:** If a face disappears in front of a background of the same colour (e.g. a person with a skin-coloured jacket turning around, or a face leaving a plain wall of similar colour), the colour check can keep the mask in place for up to `--tracking-color-hold` seconds. Lower `--tracking-color-hold` or `--tracking-color` if masks stay too long.
 - **Gaps that are too long:** A face missed for more than `--tracking-frames` consecutive frames is not interpolated; it is only masked for `--tracking-hold` seconds after it was lost and before it is found again.
-- **No appearance model:** BoT-SORT can optionally recognize people by their appearance with a person re-identification network. This is not included, because that network is trained on whole bodies rather than faces and would require PyTorch. Faces are therefore followed by their motion only.
+- **No appearance model:** BoT-SORT can optionally recognize people by their appearance with a person re-identification network. This is not included, because it would require PyTorch. Faces (and bodies, with `--tracking-bodies`) are therefore followed by their motion, and the colour check (see above).
 
 ### 360 degree videos and photos
 
@@ -429,6 +476,7 @@ The face bounding boxes predicted by the CenterFace detector are then used as ma
 ## Credits
 
 - The face tracker is based on [BoT-SORT](https://github.com/NirAharon/BoT-SORT) by Nir Aharon, Roy Orfaig and Ben-Zion Bobrovsky (MIT license), whose tracker code is included in [`deface/botsort`](deface/botsort) with modifications.
+- The optional body tracking (`--tracking-bodies`) uses the [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) person detection models by Megvii (Apache-2.0 license), which are downloaded on first use and not included.
 - `centerface.py` is based on https://github.com/Star-Clouds/centerface (revision [8c39a49](https://github.com/Star-Clouds/CenterFace/tree/8c39a497afb78fb2c064eb84bf010c273bb7d3ce)),
   [released under MIT license](https://github.com/Star-Clouds/CenterFace/blob/36afed/LICENSE)
 - The included model file `centerface.onnx` is an unmodified copy of the [`centerface_bnmerged.onnx`](https://github.com/Star-Clouds/CenterFace/blob/b82ec0c4844e89fd5a0305986aed9bdf33c72585/models/onnx/centerface_bnmerged.onnx) from https://github.com/Star-Clouds/centerface

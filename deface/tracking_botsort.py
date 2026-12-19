@@ -24,6 +24,9 @@ the face tracking:
   position (moved with the camera motion, or at the Kalman prediction) are
   compared with the previous frame; if they are nearly the same, the face is
   still considered there (for up to ``color_hold_seconds``).
+- **Bodies (optional).** With ``use_bodies``, persons are tracked as well, faces
+  are linked to the body whose head area they are in, and a face that is not
+  detected moves along with its body (see ``BODY_MIN_VOTES``, ``follow_body``).
 - **Backward tracking.** When a new face is found, weak detections in the
   buffered earlier frames are linked to it backward (following the camera
   motion), and its first box is held backward, so that faces entering the
@@ -46,12 +49,14 @@ the face tracking:
 """
 
 import math
-from collections import deque
+from collections import Counter, deque
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from deface.appearance import color_difference, crop_patch
+from scipy.optimize import linear_sum_assignment
+
 from deface.botsort import BoTSORT
 from deface.equirect import EquirectGeometry, SphericalGMC
 from deface.tracking import DUPLICATE_IOU, MIN_HITS, box_iou, expand_box
@@ -85,6 +90,99 @@ RELINK_DISTANCE = 0.5
 # (the smoothed box is grown where needed), so that smoothing does not uncover
 # a face.
 SMOOTH_MAX_UNCOVERED = 0.05
+
+
+# Bodies: a face is linked to the body whose head area it is in. The head area is
+# described relative to the body box, in units of the body width: the face center
+# may be at most BODY_MAX_DX body widths left or right of the body center, its
+# center between BODY_DY_RANGE body widths below the top of the body box, and its
+# width between BODY_SIZE_RANGE body widths. (For a standing person seen from the
+# front, the face is about 0.35 body widths wide, with its center about 0.25 body
+# widths below the top of the box.)
+BODY_MAX_DX = 0.35
+BODY_DY_RANGE = (-0.1, 0.6)
+BODY_SIZE_RANGE = (0.1, 0.8)
+# A face is linked to a body if it was found in that body's head area in at least
+# BODY_MIN_VOTES frames, and in at least half of the frames where it was found in
+# the head area of any body.
+BODY_MIN_VOTES = 3
+# Number of recent (face box, body box) pairs that are kept per face. In a frame
+# without face detection, the face box of each of the BODY_REFERENCES nearest pairs
+# is moved along with its body (shifted with the top center of the body box, and
+# scaled with the body size, by at most BODY_MAX_SCALE), and the median is used.
+# Body boxes change width and height a lot (arms, legs, occlusion, people close
+# together), so the face size is not derived from the body size directly.
+BODY_OFFSETS_KEPT = 30
+BODY_REFERENCES = 3
+BODY_MAX_SCALE = 1.25
+# Body detections down to this score continue body tracks (BoT-SORT's default)
+BODY_LOW_THRESHOLD = 0.1
+# Body tracks: a new body track continues a body that was lost up to max_gap
+# frames before, if its box overlaps the lost body's last box (moved with the
+# camera) by at least BODY_RELINK_IOU (body tracks break more easily than faces
+# are re-found, e.g. in blurred frames). While a body is lost, its predicted box is
+# used for up to BODY_PREDICT_FRAMES frames.
+BODY_RELINK_IOU = 0.3
+BODY_PREDICT_FRAMES = 5
+# In gaps between two detections, faces are placed on their body (instead of
+# interpolated) when they are more than this many frames away from a detection
+BODY_AFTER_FRAMES = 3
+# Safety margin of face boxes placed on a body (frames of expand_box margin: 50%).
+# Body boxes jitter by a good part of a small face per frame.
+BODY_MARGIN_FRAMES = 5
+
+
+def head_offset(face: np.ndarray, body: np.ndarray) -> np.ndarray:
+    """Position of a face box relative to a body box, in units of the body width:
+    (center dx from the body center, top dy from the body top, width, height)."""
+    bw = max(body[2] - body[0], 1e-6)
+    dx = ((face[0] + face[2]) - (body[0] + body[2])) / 2 / bw
+    return np.array([dx, (face[1] - body[1]) / bw, (face[2] - face[0]) / bw, (face[3] - face[1]) / bw])
+
+
+def follow_body(face: np.ndarray, body_ref: np.ndarray, body: np.ndarray) -> np.ndarray:
+    """Move a face box seen with body box ``body_ref`` along to body box ``body``."""
+    shift = np.array([(body[0] + body[2] - body_ref[0] - body_ref[2]) / 2, body[1] - body_ref[1]])
+    area_ref = max((body_ref[2] - body_ref[0]) * (body_ref[3] - body_ref[1]), 1e-6)
+    scale = math.sqrt(max((body[2] - body[0]) * (body[3] - body[1]), 1e-6) / area_ref)
+    scale = min(max(scale, 1 / BODY_MAX_SCALE), BODY_MAX_SCALE)
+    c = (face[:2] + face[2:4]) / 2 + shift
+    half = (face[2:4] - face[:2]) / 2 * scale
+    return np.concatenate([c - half, c + half])
+
+
+def head_match_cost(face: np.ndarray, body: np.ndarray) -> Optional[float]:
+    """How well a face fits the head area of a body (lower is better), None if it does not."""
+    dx, dy, w, h = head_offset(face, body)
+    cy = dy + h / 2
+    if abs(dx) > BODY_MAX_DX or not BODY_DY_RANGE[0] <= cy <= BODY_DY_RANGE[1]:
+        return None
+    if not BODY_SIZE_RANGE[0] <= w <= BODY_SIZE_RANGE[1]:
+        return None
+    return abs(dx) + abs(cy - 0.25) + 0.5 * abs(math.log(w / 0.35))
+
+
+class _SharedWarp:
+    """Camera motion 'estimator' for the body tracker: returns the motion the face
+    tracker estimated for the same frame, so it is computed only once."""
+
+    def __init__(self):
+        self.warp = np.eye(2, 3)
+
+    def apply(self, img, dets=None):
+        return self.warp
+
+
+class _SharedRotation(_SharedWarp):
+    """``_SharedWarp`` for 360 degree video (camera motion is a 3D rotation)."""
+
+    def __init__(self, gmc: SphericalGMC):
+        super().__init__()
+        self.gmc = gmc
+        self.warp = np.eye(3)
+
+    def apply_to_stracks(self, stracks, rot):
+        self.gmc.apply_to_stracks(stracks, rot)
 
 
 def _to3x3(warp: np.ndarray) -> np.ndarray:
@@ -138,6 +236,10 @@ class _FaceRecord:
         self.smooth_cache: Dict[int, np.ndarray] = {}  # smoothed boxes of final frames
         self.color: Dict[int, np.ndarray] = {}  # boxes where the lost face's colours were found
         self.patch: Optional[Tuple[int, np.ndarray]] = None  # (frame, image patch) of the latest box
+        self.body_votes: Counter = Counter()  # body track id -> frames the face was in its head area
+        self.body_offsets = deque(maxlen=BODY_OFFSETS_KEPT)  # (frame, body id, head_offset)
+        self.last_anchor = -1  # last frame in which the face was placed on its body
+        self.anchor_box: Optional[np.ndarray] = None  # box in that frame
         self.first_seen = frame_idx
         self.last_seen = frame_idx
         self.hits = 0
@@ -154,14 +256,35 @@ class _FaceRecord:
 
     @property
     def last_known(self) -> int:
-        """Last frame with a detection or a colour match."""
-        return max(self.last_seen, max(self.color, default=self.last_seen))
+        """Last frame with a detection, a colour match or a position on its body."""
+        return max(self.last_seen, max(self.color, default=self.last_seen), self.last_anchor)
 
     def known_box(self, frame_idx: int) -> np.ndarray:
-        """Detected or colour matched box in a frame that has one."""
+        """Detected, colour matched or body placed box in a frame that has one."""
         if frame_idx in self.dets:
             return self.dets[frame_idx][0]
-        return self.color[frame_idx]
+        if frame_idx in self.color:
+            return self.color[frame_idx]
+        return self.anchor_box
+
+    def link(self, frame_idx: int, body_id: int, face: np.ndarray, body: np.ndarray):
+        self.body_votes[body_id] += 1
+        self.body_offsets.append((frame_idx, body_id, face, body))
+
+    @property
+    def body(self) -> Optional[int]:
+        """Track id of the body this face belongs to, if known (see ``BODY_MIN_VOTES``)."""
+        if not self.body_votes:
+            return None
+        body_id, votes = self.body_votes.most_common(1)[0]
+        if votes >= BODY_MIN_VOTES and 2 * votes >= sum(self.body_votes.values()):
+            return body_id
+        return None
+
+    def references(self, frame_idx: int, body_id: int) -> List[Tuple[np.ndarray, np.ndarray]]:
+        """The (face box, body box) pairs nearest in time to ``frame_idx``."""
+        refs = sorted((abs(f - frame_idx), i) for i, (f, b, _, _) in enumerate(self.body_offsets) if b == body_id)
+        return [self.body_offsets[i][2:] for _, i in refs[:BODY_REFERENCES]]
 
     def score_before(self, frame_idx: int) -> float:
         """Score of the last detection up to ``frame_idx``."""
@@ -171,7 +294,8 @@ class _FaceRecord:
     @property
     def reliable(self) -> bool:
         span = self.last_seen - self.first_seen + 1
-        return self.hits >= MIN_HITS and self.hits / span >= MIN_HIT_RATIO
+        # A face that belongs to a tracked body is trusted without the ratio check
+        return self.hits >= MIN_HITS and (self.hits / span >= MIN_HIT_RATIO or self.body is not None)
 
     def prune(self, min_frame: int):
         for f in [f for f in self.dets if f < min_frame]:
@@ -230,6 +354,13 @@ class BotSortFaceTracker:
             the face is considered still there. 0 disables the check.
         color_hold_seconds: The colour check keeps a face for at most this long
             after it was last detected (``--tracking-color-hold``).
+        use_bodies: Also track bodies (persons), passed to ``update``: faces are
+            linked to the body whose head area they are in, and placed on that
+            body in frames where they are not detected (``--tracking-bodies``).
+        body_hold_seconds: Faces are placed on their body for at most this long
+            before or after they were detected (``--tracking-body-hold``).
+        body_threshold: Body detections above this score start body tracks; weaker
+            ones (down to 0.1) only continue them.
     """
 
     def __init__(
@@ -247,6 +378,9 @@ class BotSortFaceTracker:
             smooth_frames: int = 3,
             color_threshold: float = 0.08,
             color_hold_seconds: float = 2.0,
+            use_bodies: bool = False,
+            body_hold_seconds: float = 5.0,
+            body_threshold: float = 0.5,
     ):
         if max_gap < 0:
             raise ValueError('max_gap must be >= 0')
@@ -290,6 +424,25 @@ class BotSortFaceTracker:
             gmc=gmc,
             wrap_width=wrap_width,
         )
+        self.use_bodies = use_bodies
+        self.body_hold_frames = max(0, int(round(body_hold_seconds * frame_rate)))
+        self.body_low_threshold = BODY_LOW_THRESHOLD
+        self._bodies: Dict[int, Dict[int, np.ndarray]] = {}  # frame -> body id -> box
+        self._body_alias: Dict[int, int] = {}  # body track id -> body id (the first track of the body)
+        self._body_last: Dict[int, Tuple[int, np.ndarray]] = {}  # body id -> (frame, box) last found
+        if use_bodies:
+            self._shared_warp = _SharedRotation(gmc) if gmc is not None else _SharedWarp()
+            self.body_bot = BoTSORT(
+                track_high_thresh=body_threshold,
+                track_low_thresh=BODY_LOW_THRESHOLD,
+                new_track_thresh=body_threshold + 0.1,
+                track_buffer=math.ceil(lost_frames * 30 / frame_rate),
+                match_thresh=0.8,
+                frame_rate=frame_rate,
+                fuse_score=False,
+                gmc=self._shared_warp,
+                wrap_width=wrap_width,
+            )
         self.records: Dict[int, _FaceRecord] = {}  # BoT-SORT track id -> face
         self._frame_idx = -1
         self._pending = deque()
@@ -311,13 +464,15 @@ class BotSortFaceTracker:
 
     # Tracking
 
-    def update(self, dets, frame) -> List[Tuple[int, np.ndarray]]:
+    def update(self, dets, frame, bodies=None) -> List[Tuple[int, np.ndarray]]:
         """Add detections and the image of the next frame.
 
         Args:
             dets: Array of shape (N, 5) with rows (x1, y1, x2, y2, score), as
                 returned by CenterFace (run at ``self.low_threshold``).
             frame: The frame image (RGB), used for camera motion compensation.
+            bodies: With ``use_bodies``: person detections (N, 5), down to
+                ``self.body_low_threshold``.
 
         Returns:
             List of ``(frame_idx, dets)`` for frames that are now final, in order.
@@ -328,20 +483,35 @@ class BotSortFaceTracker:
         self.bot.update(dets, frame)
         self._warps[t] = _to3x3(self.bot.last_warp) if t > 0 else np.eye(3)
 
+        updated = [tr for tr in self.bot.tracked_stracks if tr.frame_id == self.bot.frame_id]
+        bodies_t = self._update_bodies(t, bodies, frame) if self.use_bodies else {}
+        links = self._assign_bodies([np.asarray(tr.det_tlbr, dtype=np.float64) for tr in updated], bodies_t)
+
         used_boxes = []
         new_records = []
-        for track in self.bot.tracked_stracks:
-            if track.frame_id != self.bot.frame_id:
-                continue  # not updated in this frame
+        for track, link in zip(updated, links):
             rec = self.records.get(track.track_id)
             if rec is None:
-                rec = self._relink(track, t)
+                rec = self._relink_body(link[0], t) if link is not None else None
+                if rec is None:
+                    rec = self._relink(track, t)
                 if rec is None:
                     rec = _FaceRecord(t, self.threshold, track.track_id)
                     new_records.append(rec)
+                rec.track_id = track.track_id
                 self.records[track.track_id] = rec
             rec.add(t, track.det_tlbr, track.score)
+            if link is not None:
+                rec.link(t, *link)
             used_boxes.append(track.det_tlbr)
+        if bodies_t:
+            # Faces that are not detected, but whose body is: remember where they are
+            for rec in self.records.values():
+                if t in rec.dets or t - rec.last_seen > self.body_hold_frames:
+                    continue
+                box = self._anchor_box(rec, t)
+                if box is not None:
+                    rec.last_anchor, rec.anchor_box = t, box
         for track in self.bot.lost_stracks:
             rec = self.records.get(track.track_id)
             if rec is not None:
@@ -397,6 +567,106 @@ class BotSortFaceTracker:
             if t in rec.dets:
                 patch = crop_patch(frame, rec.dets[t][0], wrap=wrap)
                 rec.patch = None if patch is None else (t, patch)
+
+    # Bodies
+
+    def _update_bodies(self, t: int, bodies, frame) -> Dict[int, np.ndarray]:
+        """Track the bodies of this frame; returns body track id -> box of the bodies found."""
+        bodies = np.zeros((0, 5)) if bodies is None else np.asarray(bodies, dtype=np.float64).reshape(-1, 5)
+        self._shared_warp.warp = self.bot.last_warp
+        self.body_bot.update(bodies, frame)
+        found = {}
+        new = []
+        for tr in self.body_bot.tracked_stracks:
+            if tr.frame_id != self.body_bot.frame_id:
+                continue
+            box = self.geometry.normalize(tr.det_tlbr)
+            if tr.track_id in self._body_alias:
+                found[self._body_alias[tr.track_id]] = box
+            else:
+                new.append((tr.track_id, box))
+        for track_id, box in new:
+            # A new body track: does it continue a lost body?
+            best, best_iou = track_id, BODY_RELINK_IOU
+            for body_id, (last_f, last_box) in self._body_last.items():
+                if body_id in found or t - last_f - 1 > self.max_gap:
+                    continue
+                iou = self.geometry.iou(self._move(last_box, last_f, t), box)
+                if iou >= best_iou:
+                    best, best_iou = body_id, iou
+            self._body_alias[track_id] = best
+            found[best] = box
+        for body_id, box in found.items():
+            self._body_last[body_id] = (t, box)
+        result = dict(found)
+        for tr in self.body_bot.lost_stracks:
+            body_id = self._body_alias.get(tr.track_id)
+            if body_id is not None and body_id not in result and t - self._body_last[body_id][0] <= BODY_PREDICT_FRAMES:
+                result[body_id] = self.geometry.normalize(tr.tlbr)  # Kalman prediction
+        self._bodies[t] = result
+        return found
+
+    def _assign_bodies(self, faces: List[np.ndarray], bodies: Dict[int, np.ndarray]):
+        """For each face box: (body id, head_offset) of the body whose head area it is in, or None.
+
+        Faces and bodies are matched one to one, with optimal (Hungarian) matching."""
+        links = [None] * len(faces)
+        if not faces or not bodies:
+            return links
+        ids = list(bodies)
+        big = 1e6
+        cost = np.full((len(faces), len(ids)), big)
+        for i, face in enumerate(faces):
+            for j, bid in enumerate(ids):
+                c = head_match_cost(self.geometry.align(face, bodies[bid]), bodies[bid])
+                if c is not None:
+                    cost[i, j] = c
+        for i, j in zip(*linear_sum_assignment(cost)):
+            if cost[i, j] < big:
+                body = bodies[ids[j]]
+                links[i] = (ids[j], faces[i], body)
+        return links
+
+    def _relink_body(self, body_id: int, t: int) -> Optional[_FaceRecord]:
+        """An earlier face that belongs to the body in whose head area a new face track starts."""
+        alive = {tr.track_id for tr in self.bot.tracked_stracks if tr.frame_id == self.bot.frame_id}
+        best = None
+        for rec in self.records.values():
+            if rec.body != body_id or rec.track_id in alive or rec.last_seen >= t:
+                continue
+            if t - rec.last_known - 1 > max(self.max_gap, self.body_hold_frames):
+                continue
+            if best is None or rec.last_seen > best.last_seen:
+                best = rec
+        if best is None:
+            return None
+        # The face continues with the new track: stop BoT-SORT from also continuing the old one
+        for old in [tr for tr in self.bot.lost_stracks if tr.track_id == best.track_id]:
+            old.mark_removed()
+            self.bot.lost_stracks.remove(old)
+            self.bot.removed_stracks.append(old)
+        self.records.pop(best.track_id, None)
+        best.track_id = None  # set by the caller's track
+        return best
+
+    def _anchor_box(self, rec: _FaceRecord, f: int) -> Optional[np.ndarray]:
+        """Box of a face placed on its body in frame ``f`` (if its body was found there)."""
+        body_id = rec.body
+        if body_id is None:
+            return None
+        body = self._bodies.get(f, {}).get(body_id)
+        if body is None:
+            return None
+        if f > rec.last_seen and f - rec.last_seen > self.body_hold_frames:
+            return None
+        if f < rec.first_seen and rec.first_seen - f > self.body_hold_frames:
+            return None
+        refs = rec.references(f, body_id)
+        if not refs:
+            return None
+        boxes = [follow_body(self.geometry.align(face, ref), ref, self.geometry.align(body, ref)) for face, ref in refs]
+        boxes = [self.geometry.align(b, boxes[0]) for b in boxes]
+        return self.geometry.normalize(np.median(boxes, axis=0))
 
     def _relink(self, track, t: int) -> Optional[_FaceRecord]:
         """Find the earlier face a new BoT-SORT track continues, if any (see ``RELINK_IOU``)."""
@@ -492,6 +762,15 @@ class BotSortFaceTracker:
             # Not detected, but its colours are still in place
             return rec.color[f], rec.score_before(f), False
         hold = min(rec.hits, self.hold_frames)
+        interpolated = self._interpolate(rec, f)
+        anchor = self._anchor_box(rec, f)
+        if interpolated is not None and (anchor is None or interpolated[3] <= BODY_AFTER_FRAMES):
+            return interpolated[:3]
+        if anchor is not None:
+            # Not detected, but its body is: the face moves along with its body. (In
+            # long gaps this is more accurate than interpolation, as errors of the
+            # camera motion estimate add up over the frames.)
+            return expand_box(anchor, BODY_MARGIN_FRAMES), rec.score_before(f), False
         if f < rec.first_seen:
             # Hold the first box backward, following the camera motion. Faces found
             # within the first 2 * hold_frames frames of the video are masked from
@@ -500,23 +779,10 @@ class BotSortFaceTracker:
                 box, score = self._det_box(rec, rec.first_seen), rec.dets[rec.first_seen][1]
                 return expand_box(self._move(box, rec.first_seen, f), rec.first_seen - f), score, False
             return None
-        before = [g for g in rec.dets if g < f] + [g for g in rec.color if g < f]
-        if not before:
+        prev = self._previous(rec, f)
+        if prev is None:
             return None
-        prev_f = max(before)
-        if prev_f in rec.dets:
-            pbox, pscore = self._det_box(rec, prev_f), rec.dets[prev_f][1]
-        else:
-            pbox, pscore = rec.color[prev_f], rec.score_before(prev_f)
-        after = [g for g in rec.dets if g > f]
-        if after:
-            next_f = min(after)
-            if next_f - prev_f - 1 <= self.max_gap:
-                # Interpolate between both detections, after moving them to frame f
-                nbox, nscore = self._det_box(rec, next_f), rec.dets[next_f][1]
-                a, b = self._move(pbox, prev_f, f), self._move(nbox, next_f, f)
-                box = self.geometry.lerp(a, b, (f - prev_f) / (next_f - prev_f))
-                return expand_box(box, min(f - prev_f, next_f - f)), min(pscore, nscore), False
+        prev_f, pbox, pscore = prev
         if f - prev_f <= hold:
             # Face lost: follow the Kalman prediction (or the last box, moved with the camera)
             box = rec.preds.get(f) if prev_f in rec.dets else None
@@ -524,6 +790,34 @@ class BotSortFaceTracker:
                 box = self._move(pbox, prev_f, f)
             return expand_box(box, f - prev_f), pscore, False
         return None
+
+    def _previous(self, rec: _FaceRecord, f: int):
+        """(frame, box, score) of the last detection or colour match of a face before ``f``."""
+        before = [g for g in rec.dets if g < f] + [g for g in rec.color if g < f]
+        if not before:
+            return None
+        prev_f = max(before)
+        if prev_f in rec.dets:
+            return prev_f, self._det_box(rec, prev_f), rec.dets[prev_f][1]
+        return prev_f, rec.color[prev_f], rec.score_before(prev_f)
+
+    def _interpolate(self, rec: _FaceRecord, f: int):
+        """Box of a face in a gap between two detections (or a colour match and a detection):
+        (box, score, False, frames to the nearest of both)."""
+        prev = self._previous(rec, f)
+        after = [g for g in rec.dets if g > f]
+        if prev is None or not after:
+            return None
+        prev_f, pbox, pscore = prev
+        next_f = min(after)
+        if next_f - prev_f - 1 > self.max_gap:
+            return None
+        # Interpolate between both, after moving them to frame f
+        nbox, nscore = self._det_box(rec, next_f), rec.dets[next_f][1]
+        a, b = self._move(pbox, prev_f, f), self._move(nbox, next_f, f)
+        box = self.geometry.lerp(a, b, (f - prev_f) / (next_f - prev_f))
+        distance = min(f - prev_f, next_f - f)
+        return expand_box(box, distance), min(pscore, nscore), False, distance
 
     def _finalize(self, f: int) -> np.ndarray:
         orphans = self._orphans.pop(f, np.zeros((0, 5)))
@@ -549,9 +843,13 @@ class BotSortFaceTracker:
             del self.records[tid]
         for rec in list(self.records.values()):
             rec.prune(min_frame)
-        for d in (self._unused, self._warps, self._orphans):
+        for d in (self._unused, self._warps, self._orphans, self._bodies):
             for f in [f for f in d if f < min_frame]:
                 del d[f]
+        for body_id in [b for b, (f, _) in self._body_last.items() if f < min_frame]:
+            del self._body_last[body_id]
+        for track_id in [tid for tid, b in self._body_alias.items() if b not in self._body_last]:
+            del self._body_alias[track_id]
 
     def flush(self) -> List[Tuple[int, np.ndarray]]:
         """Release all remaining frames (call after the last frame)."""
@@ -563,4 +861,7 @@ class BotSortFaceTracker:
         self._unused = {}
         self._warps = {}
         self._orphans = {}
+        self._bodies = {}
+        self._body_alias = {}
+        self._body_last = {}
         return released

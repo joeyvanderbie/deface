@@ -47,4 +47,8 @@ deface ${tmpdir}/video360.mp4 -o ${tmpdir}/video360_anonymized.mp4 --disable-pro
 deface ${tmpdir}/video360.mp4 -o ${tmpdir}/video360_anonymized_flat.mp4 --projection flat --disable-progress-output
 deface ./examples/city.jpg -o ${tmpdir}/city_equirect.jpg --projection equirect
 
+# Experimental body tracking (downloads the 4 MB "nano" person detection model on first use)
+deface ${tmpdir}/video.mp4 -o ${tmpdir}/video_anonymized_bodies.mp4 --tracking-bodies on --body-model nano --disable-progress-output
+deface ${tmpdir}/video360.mp4 -o ${tmpdir}/video360_anonymized_bodies.mp4 --tracking-bodies on --body-model nano --disable-progress-output
+
 # TODO: Add more tests (different EPs)

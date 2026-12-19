@@ -166,6 +166,9 @@ def video_detect(
         tracking_smooth: int = 3,
         tracking_color: float = 0.08,
         tracking_color_hold: float = 2.0,
+        tracking_bodies: bool = False,
+        body_model: str = 'tiny',
+        tracking_body_hold: float = 5.0,
         projection: str = 'auto',
 ):
     try:
@@ -238,6 +241,7 @@ def video_detect(
             projection=projection, frame_size=(width, height),
             min_detections=tracking_min_detections, smooth_frames=tracking_smooth,
             color_threshold=tracking_color, color_hold_seconds=tracking_color_hold,
+            use_bodies=tracking_bodies, body_hold_seconds=tracking_body_hold,
         )
         detect_threshold = tracker.low_threshold
         frame_buffer = deque()  # Frames waiting for the tracker to finalize their detections
@@ -256,6 +260,15 @@ def video_detect(
         tracker = None
         detect_threshold = threshold
 
+    detect_bodies = None
+    if tracking_bodies and tracking and tracker_type == 'botsort':
+        from deface.bodies import BodyDetector, EquirectBodyDetector
+        body_detector = BodyDetector(body_model)
+        detect_bodies = (EquirectBodyDetector(body_detector, width, height)
+                         if projection == 'equirect' else body_detector)
+    elif tracking_bodies:
+        print('Note: "--tracking-bodies" needs face tracking with "--tracker botsort"; ignoring it.')
+
     if tracker is not None:
         buffer_bytes = (tracking_frames + 1) * width * height * 3
         if buffer_bytes > 2 * 1024 ** 3:
@@ -267,12 +280,14 @@ def video_detect(
     for frame in read_iter:
         # Perform network inference, get bb dets but discard landmark predictions
         dets, _ = detect(frame, threshold=detect_threshold)
+        bodies = detect_bodies(frame, tracker.body_low_threshold) if detect_bodies is not None else None
 
         if tracker is None:
             keep_going = emit(frame, dets)
         else:
             frame_buffer.append(frame)
-            for _, final_dets in tracker.update(dets, frame):
+            released = tracker.update(dets, frame) if bodies is None else tracker.update(dets, frame, bodies)
+            for _, final_dets in released:
                 keep_going = emit(frame_buffer.popleft(), final_dets)
                 if not keep_going:
                     break
@@ -463,6 +478,15 @@ def parse_cli_args():
         '--tracking-color-hold', default=2.0, type=float, metavar='SECONDS',
         help='Maximum time the colour check keeps a face that is no longer detected. Default: 2.')
     parser.add_argument(
+        '--tracking-bodies', default='off', choices=['on', 'off'],
+        help='Experimental: also detect and track persons (bodies), link each face to the body it belongs to, and keep anonymizing the face at its place on the body when the face detector loses it (e.g. when the person turns away). Downloads a person detection model on first use (see --body-model) and roughly doubles the processing time. Only with "--tracker botsort". Default: "off".')
+    parser.add_argument(
+        '--body-model', default='tiny', metavar='MODEL',
+        help='Person detection model for "--tracking-bodies": "nano" (4 MB, fastest), "tiny" (20 MB) or "s" (36 MB, most accurate), YOLOX models downloaded on first use, or the path of a YOLOX ONNX file. Default: "tiny".')
+    parser.add_argument(
+        '--tracking-body-hold', default=5.0, type=float, metavar='SECONDS',
+        help='With "--tracking-bodies": how long (at most) a face is placed on its body before or after it was detected. Default: 5.')
+    parser.add_argument(
         '--tracking-smooth', default=3, type=int, metavar='FRAMES',
         help='Smooth the position and size of the masks of tracked faces over FRAMES frames before and after (following the camera motion), so that their shape changes gradually instead of jittering from frame to frame. The mask still covers the detected face. 0 disables smoothing. Only with "--tracker botsort". Default: 3.')
     parser.add_argument(
@@ -489,6 +513,8 @@ def parse_cli_args():
         parser.error('--tracking-color must be between 0 and 1')
     if args.tracking_color_hold < 0:
         parser.error('--tracking-color-hold must be >= 0')
+    if args.tracking_body_hold < 0:
+        parser.error('--tracking-body-hold must be >= 0')
 
     if args.input == ['cam']:  # Shortcut for webcam demo with live preview
         args.input = ['<video0>']
@@ -538,6 +564,9 @@ def main():
     tracking_smooth = args.tracking_smooth
     tracking_color = args.tracking_color
     tracking_color_hold = args.tracking_color_hold
+    tracking_bodies = args.tracking_bodies == 'on'
+    body_model = args.body_model
+    tracking_body_hold = args.tracking_body_hold
     projection = args.projection
 
     if in_shape is not None:
@@ -596,6 +625,9 @@ def main():
                 tracking_smooth=tracking_smooth,
                 tracking_color=tracking_color,
                 tracking_color_hold=tracking_color_hold,
+                tracking_bodies=tracking_bodies,
+                body_model=body_model,
+                tracking_body_hold=tracking_body_hold,
                 projection=projection,
             )
         elif filetype == 'image':

@@ -316,3 +316,95 @@ def test_crop_patch_wraps_around_for_360_frames():
     p = crop_patch(frame, [190, 10, 210, 30], wrap=True)
     assert p is not None and p.min() > 250
     assert crop_patch(frame, [190, 10, 210, 30], wrap=False) is None  # half outside the frame
+
+
+# Bodies
+
+from deface.tracking_botsort import follow_body, head_match_cost
+
+
+def body(x, y, w=60, h=170, score=0.9):
+    return [x, y, x + w, y + h, score]
+
+
+def test_head_match_cost_accepts_faces_in_the_head_area_only():
+    b = np.array(body(100, 50)[:4], dtype=float)
+    assert head_match_cost(np.array([118, 55, 140, 77.0]), b) is not None  # head of the body
+    assert head_match_cost(np.array([118, 150, 140, 172.0]), b) is None  # at belly height
+    assert head_match_cost(np.array([150, 55, 172, 77.0]), b) is None  # beside the head
+    assert head_match_cost(np.array([128, 55, 132, 59.0]), b) is None  # far too small
+
+
+def test_follow_body_moves_face_with_the_body_top():
+    face = np.array([118, 55, 140, 77.0])
+    moved = follow_body(face, np.array([100, 50, 160, 220.0]), np.array([130, 60, 190, 230.0]))
+    np.testing.assert_allclose(moved, face + [30, 10, 30, 10])
+
+
+def run_bodies(tracker, faces, bodies, frames=None):
+    out = {}
+    if frames is None:
+        frames = [np.zeros((240, 320, 3), np.uint8)] * len(faces)
+    for f, b, frame in zip(faces, bodies, frames):
+        out.update(dict(tracker.update(np.array(f, dtype=np.float32).reshape(-1, 5), frame,
+                                       np.array(b, dtype=np.float32).reshape(-1, 5))))
+    out.update(dict(tracker.flush()))
+    return out
+
+
+def test_face_follows_its_body_while_not_detected():
+    # A person walks to the right; the face is not detected from frame 10 on (turned away)
+    n = 30
+    faces = [[det(18 + 4 * t, 55, size=22)] if t < 10 else [] for t in range(n)]
+    bodies = [[body(4 * t, 50)] for t in range(n)]
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none', frame_rate=10,
+                                 hold_seconds=0.2, color_threshold=0, use_bodies=True, body_hold_seconds=1.5)
+    out = run_bodies(tracker, faces, bodies)
+    # Placed on the body for 1.5 s (15 frames) after the last detection
+    assert [len(out[t]) for t in range(n)] == [1] * 25 + [0] * 5
+    for t in (12, 20, 24):
+        face = np.array([18 + 4 * t, 55, 40 + 4 * t, 77])
+        box = out[t][0][:4]
+        assert box[0] <= face[0] and box[1] <= face[1] and box[2] >= face[2] and box[3] >= face[3]
+        assert box[2] - box[0] < 2 * 22  # not much larger than the face
+    # Without bodies, the face is only held for hold_seconds
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none', frame_rate=10,
+                                 hold_seconds=0.2, color_threshold=0)
+    out = run(tracker, faces)
+    assert [len(out[t]) for t in range(n)] == [1] * 12 + [0] * 18
+
+
+def test_face_is_not_linked_to_another_body():
+    # The face is beside the body, not on its head: no body placing
+    n = 20
+    faces = [[det(100, 55, size=22)] if t < 8 else [] for t in range(n)]
+    bodies = [[body(10, 50)] for t in range(n)]
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=5, cmc_method='none', frame_rate=10,
+                                 hold_seconds=0.2, color_threshold=0, use_bodies=True)
+    out = run_bodies(tracker, faces, bodies)
+    assert [len(out[t]) for t in range(n)] == [1] * 10 + [0] * 10
+
+
+def test_broken_body_track_is_relinked():
+    # The body detector misses the body for 8 frames, then BoT-SORT starts a new
+    # track for it: the face stays linked to it
+    n = 30
+    faces = [[det(18 + 2 * t, 55, size=22)] if t < 8 else [] for t in range(n)]
+    bodies = [[body(2 * t, 50)] if not 10 <= t < 18 else [] for t in range(n)]
+    tracker = BotSortFaceTracker(threshold=0.5, max_gap=10, cmc_method='none', frame_rate=10,
+                                 hold_seconds=0.2, color_threshold=0, use_bodies=True, body_hold_seconds=2)
+    out = run_bodies(tracker, faces, bodies)
+    assert all(len(out[t]) == 1 for t in range(18, 28))
+
+
+def test_body_detector_finds_persons():
+    import os
+    from deface.bodies import MODELS, cache_dir
+    if not os.path.isfile(os.path.join(cache_dir(), MODELS['nano'][0])):
+        pytest.skip('body detection model not downloaded')
+    import imageio.v2 as iio
+    from deface.bodies import BodyDetector
+    img = iio.imread(os.path.join(os.path.dirname(__file__), '..', 'examples', 'city.jpg'))
+    persons = BodyDetector('nano')(img, 0.3)
+    assert len(persons) >= 10
+    assert (persons[:, 2] > persons[:, 0]).all() and (persons[:, 3] > persons[:, 1]).all()
